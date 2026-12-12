@@ -312,27 +312,125 @@ fn tokenize(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn token_forms(tok: &str) -> Vec<&str> {
-    let mut v = vec![tok];
-    if tok.ends_with('s') && tok.len() > 3 { v.push(&tok[..tok.len()-1]); }
+fn token_forms(tok: &str) -> Vec<String> {
+    let mut v = vec![tok.to_string()];
+    if tok.ends_with('s') && tok.len() > 3 { v.push(tok[..tok.len()-1].to_string()); }
+    if tok.ends_with("ing") && tok.len() > 5 {
+        let base = &tok[..tok.len()-3];
+        v.push(base.to_string());
+        let b = base.as_bytes();
+        if b.len() >= 2 && b[b.len()-1] == b[b.len()-2] { v.push(base[..base.len()-1].to_string()); }
+        v.push(format!("{}e", base));
+    }
+    if tok.ends_with("ed") && tok.len() > 4 {
+        let base = &tok[..tok.len()-2];
+        v.push(base.to_string());
+        let b = base.as_bytes();
+        if b.len() >= 2 && b[b.len()-1] == b[b.len()-2] { v.push(base[..base.len()-1].to_string()); }
+    }
     v
+}
+
+fn synonyms(tok: &str) -> &'static [&'static str] {
+    match tok {
+        "quit" | "exit" | "leave" | "close" => &["quit", "exit", "close", "leave"],
+        "save" | "write" => &["save", "write"],
+        "search" | "find" | "lookup" | "locate" => &["search", "find", "pattern"],
+        "replace" | "substitute" | "swap" => &["replace", "substitute", "change"],
+        "delete" | "remove" | "kill" => &["delete", "remove", "kill"],
+        "copy" | "yank" => &["copy", "yank"],
+        "paste" | "put" => &["paste", "put"],
+        "undo" | "revert" => &["undo", "revert"],
+        "redo" => &["redo", "repeat"],
+        "line" | "lines" => &["line", "lines"],
+        "word" | "words" => &["word", "words"],
+        "window" | "windows" | "split" | "splits" => &["window", "split"],
+        "buffer" | "buffers" => &["buffer", "buffers"],
+        "tab" | "tabs" => &["tab", "tabs"],
+        "jump" | "goto" | "go" => &["jump", "go", "goto"],
+        "file" | "files" | "open" => &["file", "open", "edit"],
+        "help" | "manual" | "docs" => &["help", "manual"],
+        "indent" | "indentation" => &["indent", "shift"],
+        "comment" => &["comment"],
+        "format" | "reformat" => &["format", "indent"],
+        "fold" | "folding" => &["fold", "folding"],
+        "macro" | "macros" | "record" => &["macro", "record"],
+        "mark" | "marks" | "bookmark" => &["mark", "marks"],
+        "motion" | "move" | "movement" => &["move", "motion", "word"],
+        "scroll" | "scrolling" => &["scroll", "scrolling"],
+        "visual" | "select" | "selection" => &["visual", "select"],
+        _ => &[],
+    }
+}
+
+fn expand_tokens(tokens: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |s: String| { if !s.is_empty() && seen.insert(s.clone()) { out.push(s); } };
+    for t in tokens {
+        for form in token_forms(t) {
+            push(form.clone());
+            for syn in synonyms(&form) { push((*syn).to_string()); }
+        }
+        for syn in synonyms(t) { push((*syn).to_string()); }
+    }
+    out
 }
 
 fn fts_query(query: &str) -> Option<String> {
     let toks = tokenize(query);
     if toks.is_empty() { return None; }
-    // quote tokens to avoid FTS syntax errors; add prefix wildcard for partials
+    let expanded = expand_tokens(&toks);
     let mut parts: Vec<String> = Vec::new();
-    for t in &toks {
+    for t in &expanded {
         let esc = t.replace('"', "");
         if esc.is_empty() { continue; }
         parts.push(format!("\"{}\"*", esc));
     }
+    // fuzzy: for longer tokens also try a prefix-truncated form to catch typos
+    for t in &toks {
+        if t.len() >= 5 {
+            let esc = t[..t.len()-1].replace('"', "");
+            if !esc.is_empty() { parts.push(format!("\"{}\"*", esc)); }
+        }
+    }
     if parts.is_empty() { None } else { Some(parts.join(" OR ")) }
 }
 
+fn edit_distance(a: &str, b: &str) -> usize {
+    // small Levenshtein for fuzzy matching (short query tokens)
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() { return b.len(); }
+    if b.is_empty() { return a.len(); }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur: Vec<usize> = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn fuzzy_match(tok: &str, hay: &str) -> bool {
+    if tok.len() < 4 { return false; }
+    let maxd = if tok.len() >= 7 { 2 } else { 1 };
+    for word in hay.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if word.len() < 3 { continue; }
+        // cheap length guard
+        let dl = (word.len() as isize - tok.len() as isize).unsigned_abs();
+        if dl > maxd { continue; }
+        if edit_distance(tok, word) <= maxd { return true; }
+    }
+    false
+}
+
 fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
-    // Prefer FTS5 (bm25 ranking) when available; fall back to simple token scan.
+    // Prefer FTS5 (bm25 ranking, synonym-expanded) then fall back to fuzzy scan.
     if let Some(hits) = search_fts(conn, query, limit) {
         if !hits.is_empty() { return Ok(hits); }
     }
@@ -371,6 +469,7 @@ fn search_fts(conn: &Connection, query: &str, limit: usize) -> Option<Vec<Hit>> 
 
 fn search_scan(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
     let tokens = tokenize(query);
+    let expanded = expand_tokens(&tokens);
     let mut stmt = conn.prepare("SELECT question, answer, commands, tags, source FROM qa")?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -392,14 +491,28 @@ fn search_scan(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result
         if !ql.trim().is_empty() && hay_q.contains(ql.trim()) {
             score += 20;
         }
-        for tok in &tokens {
+        // exact/prefix token & synonym matches
+        for tok in &expanded {
             let mut matched_q = false;
             let mut matched_t = false;
             let mut matched_a = false;
             for form in token_forms(tok) {
-                if !matched_q && hay_q.contains(form) { matched_q = true; score += 5; }
-                if !matched_t && hay_t.contains(form) { matched_t = true; score += 4; }
-                if !matched_a && hay_a.contains(form) { matched_a = true; score += 1; }
+                if !matched_q && hay_q.contains(&form) { matched_q = true; score += 5; }
+                if !matched_t && hay_t.contains(&form) { matched_t = true; score += 4; }
+                if !matched_a && hay_a.contains(&form) { matched_a = true; score += 1; }
+            }
+        }
+        // fuzzy match on original tokens (typo tolerance)
+        for tok in &tokens {
+            if fuzzy_match(tok, &hay_q) { score += 3; }
+            else if fuzzy_match(tok, &hay_t) { score += 2; }
+            else if fuzzy_match(tok, &hay_a) { score += 1; }
+        }
+        // also try fuzzy of stemmed forms
+        for tok in &tokens {
+            for form in token_forms(tok) {
+                if form == *tok { continue; }
+                if fuzzy_match(&form, &hay_q) { score += 2; }
             }
         }
         if score > 0 {
