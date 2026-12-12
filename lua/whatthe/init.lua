@@ -74,8 +74,11 @@ local function render_results(buf, results, query)
   local lines = {}
   local highlights = {} -- {line, col_start, col_end, hl}
   local function add(text, hl)
-    table.insert(lines, text)
-    if hl then table.insert(highlights, { #lines - 1, 0, -1, hl }) end
+    -- nvim_buf_set_lines rejects items containing newlines
+    for part in tostring(text):gmatch("[^\n]+") do
+      table.insert(lines, part)
+      if hl then table.insert(highlights, { #lines - 1, 0, -1, hl }) end
+    end
   end
 
   if #results == 0 then
@@ -83,8 +86,9 @@ local function render_results(buf, results, query)
   else
     for i, r in ipairs(results) do
       local cmds = table.concat(r.commands or {}, "  ")
-      add(string.format(" %d. %s", i, r.question), "Title")
-      add("    " .. (r.answer or ""), "Normal")
+      add(string.format(" %d. %s", i, r.question or ""), "Title")
+      local ans = (r.answer or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+      add("    " .. ans, "Normal")
       add("    " .. cmds, "Special")
       if i < #results then add("") end
     end
