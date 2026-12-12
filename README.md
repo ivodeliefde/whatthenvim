@@ -1,0 +1,38 @@
+# whatthe.nvim
+
+Neovim plugin: ask a natural-language question, get matching nvim commands to memorize/type (nothing is executed).
+
+## How it works
+
+- `lua/whatthe/` opens a floating prompt + results window (default keymap: `<leader>?`, command: `:WhatThe`).
+- `backend/` is a small Rust CLI that stores/searches Q&A entries in a local SQLite DB (`~/.local/share/nvim/whatthe.db`).
+- On first run the backend reads Neovim's user manual (`doc/usr_*.txt` from your nvim runtime, e.g. `:help usr_03.txt`) and indexes sections into SQLite for querying.
+
+## Build
+
+```sh
+cd backend
+cargo build --release
+```
+
+The plugin looks for `backend/target/release/whatthe` (or `debug/whatthe`) inside the plugin directory.
+
+## Use (lazy.nvim)
+
+```lua
+{ dir = "/path/to/whatthe.nvim" } -- or your git url
+```
+
+## Config
+
+```lua
+require("whatthe").setup({
+  bin = nil,    -- optional explicit path to `whatthe` binary
+  db = nil,     -- optional sqlite db path
+  docdir = nil, -- optional nvim runtime doc dir (auto-detected)
+  limit = 8,
+  keymap = "<leader>?",
+})
+```
+
+In the prompt: type a question, press Enter. `q`/`Esc` closes.

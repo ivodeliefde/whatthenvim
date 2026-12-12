@@ -1,0 +1,424 @@
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use std::env;
+use std::path::PathBuf;
+
+#[derive(Serialize)]
+struct Hit {
+    question: String,
+    answer: String,
+    commands: Vec<String>,
+    score: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    source: String,
+}
+
+fn db_path() -> PathBuf {
+    if let Ok(p) = env::var("WHATTHE_DB") {
+        return PathBuf::from(p);
+    }
+    if let Ok(home) = env::var("HOME") {
+        let mut p = PathBuf::from(home);
+        p.push(".local/share/nvim/whatthe.db");
+        return p;
+    }
+    PathBuf::from("whatthe.db")
+}
+
+fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS qa (
+            id INTEGER PRIMARY KEY,
+            question TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            commands TEXT NOT NULL, -- json array of strings
+            tags TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_qa_question ON qa(question);",
+    )?;
+    // migration for existing dbs without source column
+    let _ = conn.execute("ALTER TABLE qa ADD COLUMN source TEXT NOT NULL DEFAULT ''", []);
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
+    if count == 0 {
+        let n = seed_from_docs(conn, docdir);
+        if n == 0 {
+            seed_fallback(conn)?;
+        }
+    }
+    Ok(())
+}
+
+fn find_docdir(explicit: Option<&str>) -> Option<PathBuf> {
+    if let Some(d) = explicit {
+        let p = PathBuf::from(d);
+        if p.is_dir() { return Some(p); }
+    }
+    if let Ok(d) = env::var("WHATTHE_DOCDIR") {
+        let p = PathBuf::from(d);
+        if p.is_dir() { return Some(p); }
+    }
+    // common locations relative to nvim binary
+    if let Ok(out) = std::process::Command::new("nvim")
+        .args(["--clean", "--headless", "+lua local f=io.open('/tmp/opencode/whatthe_rt.txt','w'); local r=vim.api.nvim_get_runtime_file('doc/usr_01.txt',false)[1] or ''; f:write(r); f:close(); vim.cmd('qa')"])
+        .output()
+    {
+        let _ = out;
+        if let Ok(p) = std::fs::read_to_string("/tmp/opencode/whatthe_rt.txt") {
+            let p = p.trim().to_string();
+            if !p.is_empty() {
+                if let Some(parent) = PathBuf::from(&p).parent() {
+                    if parent.is_dir() { return Some(parent.to_path_buf()); }
+                }
+            }
+        }
+    }
+    // static common paths
+    for base in ["/usr/share/nvim/runtime/doc", "/usr/local/share/nvim/runtime/doc"] {
+        let p = PathBuf::from(base);
+        if p.join("usr_01.txt").is_file() { return Some(p); }
+    }
+    None
+}
+
+fn seed_from_docs(conn: &Connection, docdir: Option<&str>) -> usize {
+    let dir = match find_docdir(docdir) {
+        Some(d) => d,
+        None => return 0,
+    };
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("usr_") && n.ends_with("txt"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    let mut total = 0usize;
+    let mut stmt = match conn.prepare("INSERT INTO qa(question, answer, commands, tags, source) VALUES (?1, ?2, ?3, ?4, ?5)") {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    for f in files {
+        let text = match std::fs::read_to_string(&f) { Ok(t) => t, Err(_) => continue };
+        let fname = f.file_name().and_then(|n| n.to_str()).unwrap_or("usr");
+        let (title, sections) = parse_usr_manual(&text, fname);
+        for sec in sections {
+            let question = if title.is_empty() { sec.heading.clone() } else { format!("{} - {}", title, sec.heading) };
+            let commands = extract_commands(&sec.body);
+            let tags = format!("{} {}", fname.replace(".txt",""), title.to_lowercase());
+            let ans = truncate(&sec.body, 700);
+            let src = format!("{} {}", fname, sec.tag);
+            if stmt.execute(params![question, ans, serde_json::to_string(&commands).unwrap_or("[]".into()), tags, src]).is_ok() {
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
+struct Section { heading: String, body: String, tag: String }
+
+fn parse_usr_manual(text: &str, fname: &str) -> (String, Vec<Section>) {
+    let lines: Vec<&str> = text.lines().collect();
+    // title: first non-empty, non-* line after header noise
+    let mut title = String::new();
+    for l in &lines {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with('*') || t.starts_with('=') || t.starts_with("VIM USER MANUAL") || t.starts_with("NVIM") { continue; }
+        // skip "by Bram" and toc-ish
+        if t.to_lowercase().starts_with("by ") { continue; }
+        title = t.trim().to_string();
+        break;
+    }
+    if title.is_empty() { title = fname.replace(".txt",""); }
+
+    let mut sections: Vec<Section> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        // section heading like: *03.1*	Word movement  OR *03.1*  Word movement
+        if let Some((tag, heading)) = parse_section_heading(line) {
+            // collect body until next section heading or EOF
+            let mut body_lines: Vec<&str> = Vec::new();
+            i += 1;
+            // skip underline/blank lines immediately after heading
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if t.is_empty() || t.chars().all(|c| c == '=') { i += 1; continue; }
+                break;
+            }
+            while i < lines.len() {
+                if parse_section_heading(lines[i]).is_some() { break; }
+                // stop at next chapter marker line starting with === followed by a new *NN? not reliable; rely on heading
+                // also stop before "Next chapter:" / "Previous chapter:" / "Copyright" nav blocks at file end
+                let t = lines[i].trim();
+                if t.starts_with("Next chapter:") || t.starts_with("Previous chapter:") || t.starts_with("Table of contents:") {
+                    i += 1; continue;
+                }
+                body_lines.push(lines[i]);
+                i += 1;
+            }
+            // trim trailing blanks / separators
+            while body_lines.last().map(|l| { let t=l.trim(); t.is_empty() || t.chars().all(|c| c=='=') }).unwrap_or(false) {
+                body_lines.pop();
+            }
+            let body = clean_body(&body_lines.join("\n"));
+            if !body.is_empty() {
+                sections.push(Section { heading, body, tag });
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    // fallback: if no *NN.N* sections found, treat whole file as one section
+    if sections.is_empty() {
+        let body = clean_body(text);
+        let body = truncate(&body, 1200);
+        sections.push(Section { heading: title.clone(), body, tag: fname.to_string() });
+    }
+    (title, sections)
+}
+
+fn parse_section_heading(line: &str) -> Option<(String, String)> {
+    // matches: *03.1*	Word movement  or *03.1*  Word movement
+    let t = line.trim_end();
+    if !t.starts_with('*') { return None; }
+    let rest = &t[1..];
+    let end = rest.find('*')?;
+    let tag = &rest[..end];
+    // tag should look like 03.1 or 02.8 or 12.1 etc (digits.digits)
+    let mut parts = tag.split('.');
+    let a = parts.next().unwrap_or("");
+    let b = parts.next().unwrap_or("");
+    if a.is_empty() || b.is_empty() || parts.next().is_some() { return None; }
+    if !a.chars().all(|c| c.is_ascii_digit()) || !b.chars().all(|c| c.is_ascii_digit()) { return None; }
+    let heading = rest[end+1..].trim().to_string();
+    if heading.is_empty() { return None; }
+    Some((tag.to_string(), heading))
+}
+
+fn clean_body(s: &str) -> String {
+    // remove vim help markup artifacts lightly and collapse excess blank lines
+    let mut out: Vec<String> = Vec::new();
+    let mut blank = 0;
+    for line in s.lines() {
+        // skip separator-only lines
+        let t = line.trim_end();
+        if t.trim().chars().all(|c| c == '=') && !t.trim().is_empty() { continue; }
+        // drop pure tag lines like *foo* at start of line alone
+        if t.trim_start().starts_with('*') && t.trim_end().ends_with('*') && !t.contains(' ') { continue; }
+        if t.trim().is_empty() { blank += 1; if blank > 1 { continue; } out.push(String::new()); continue; }
+        blank = 0;
+        // strip inline *tag* markers a bit: keep content
+        out.push(t.to_string());
+    }
+    out.join("\n").trim().to_string()
+}
+
+fn extract_commands(body: &str) -> Vec<String> {
+    let mut cmds: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |c: String| {
+        let c = c.trim().to_string();
+        if c.is_empty() || c.len() > 40 { return; }
+        if seen.insert(c.clone()) { cmds.push(c); }
+    };
+    // quoted commands like "w", "3w", "G", ":wq", "<C-r>"
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if let Some(end) = body[i+1..].find('"') {
+                let token = &body[i+1..i+1+end];
+                if looks_like_command(token) { push(token.to_string()); }
+                i = i + 1 + end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    // :ex commands on their own
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with(':') {
+            let cmd: String = t.chars().take_while(|c| !c.is_whitespace()).collect();
+            if cmd.len() >= 2 && cmd.len() <= 30 { push(cmd); }
+        }
+    }
+    cmds.truncate(12);
+    cmds
+}
+
+fn looks_like_command(s: &str) -> bool {
+    if s.is_empty() || s.len() > 30 { return false; }
+    if s.contains(' ') {
+        return s.starts_with(':') && s.len() < 25;
+    }
+    let has_cmd = s.chars().any(|c| c.is_ascii_digit() || ":<>@#%$^*[]{}'`/?!.-_=+\"".contains(c))
+        || s.chars().any(|c| c.is_ascii_uppercase());
+    let is_short = s.chars().all(|c| c.is_ascii_alphabetic()) && s.len() <= 4;
+    let is_ctrl = s.starts_with("<") && s.ends_with(">");
+    has_cmd || is_short || is_ctrl
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max { return s.to_string(); }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+    format!("{}...", &s[..end])
+}
+
+fn seed_fallback(conn: &Connection) -> rusqlite::Result<()> {
+    // minimal fallback when no docs found
+    let items: Vec<(&str, &str, &str, &str)> = vec![
+        ("how do i quit vim / exit neovim", "Quit current window. Use force-quit to discard changes.", r##" [":q", ":qa", ":q!", ":wq", ":xa"] "##, "quit exit close leave"),
+        ("how do i save a file", "Write buffer to disk.", r##" [":w", ":wa", ":wq"] "##, "save write"),
+        ("how do i search and replace", "Substitute over range. % means whole file, g means all on line.", r##" [":%s/old/new/g", ":%s/old/new/gc"] "##, "replace substitute search"),
+    ];
+    let mut stmt = conn.prepare("INSERT INTO qa(question, answer, commands, tags, source) VALUES (?1, ?2, ?3, ?4, 'fallback')")?;
+    for (q, a, c, t) in items { stmt.execute(params![q, a, c.trim(), t])?; }
+    Ok(())
+}
+
+fn tokenize(s: &str) -> Vec<String> {
+    let stop = ["how", "do", "the", "in", "to", "is", "my", "me", "of", "and", "or", "can", "what"];
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '/')
+        .filter(|w| w.len() > 1 && !stop.contains(w))
+        .map(|w| w.to_string())
+        .collect()
+}
+
+fn token_forms(tok: &str) -> Vec<&str> {
+    let mut v = vec![tok];
+    if tok.ends_with('s') && tok.len() > 3 { v.push(&tok[..tok.len()-1]); }
+    v
+}
+
+fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
+    let tokens = tokenize(query);
+    let mut stmt = conn.prepare("SELECT question, answer, commands, tags, source FROM qa")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut hits: Vec<Hit> = Vec::new();
+    for row in rows {
+        let (question, answer, commands_json, tags, source) = row?;
+        let hay_q = question.to_lowercase();
+        let hay_t = tags.to_lowercase();
+        let hay_a = answer.to_lowercase();
+        let mut score: i64 = 0;
+        let ql = query.to_lowercase();
+        if !ql.trim().is_empty() && hay_q.contains(ql.trim()) {
+            score += 20;
+        }
+        for tok in &tokens {
+            let mut matched_q = false;
+            let mut matched_t = false;
+            let mut matched_a = false;
+            for form in token_forms(tok) {
+                if !matched_q && hay_q.contains(form) { matched_q = true; score += 5; }
+                if !matched_t && hay_t.contains(form) { matched_t = true; score += 4; }
+                if !matched_a && hay_a.contains(form) { matched_a = true; score += 1; }
+            }
+        }
+        if score > 0 {
+            let commands: Vec<String> = serde_json::from_str(&commands_json).unwrap_or_default();
+            hits.push(Hit { question, answer, commands, score, source });
+        }
+    }
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then(a.question.cmp(&b.question)));
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    // Usage: whatthe [--db PATH] [--docdir PATH] [--limit N] <query...>
+    //        whatthe --list   (dump all, for debugging)
+    let mut db = db_path();
+    let mut limit: usize = 8;
+    let mut list = false;
+    let mut docdir: Option<String> = None;
+    let mut qparts: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => { i += 1; if i < args.len() { db = PathBuf::from(&args[i]); } }
+            "--docdir" => { i += 1; if i < args.len() { docdir = Some(args[i].clone()); } }
+            "--limit" => { i += 1; if i < args.len() { limit = args[i].parse().unwrap_or(8); } }
+            "--list" => { list = true; }
+            "--help" | "-h" => {
+                print!("{}", serde_json::json!({"ok":true,"usage":"whatthe [--db PATH] [--docdir PATH] [--limit N] <question>"}));
+                return;
+            }
+            s => qparts.push(s.to_string()),
+        }
+        i += 1;
+    }
+    if let Some(parent) = db.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let conn = match Connection::open(&db) {
+        Ok(c) => c,
+        Err(e) => { print!("{{\"ok\":false,\"error\":{}}}", json_str(&e.to_string())); return; }
+    };
+    if let Err(e) = ensure_db(&conn, docdir.as_deref()) {
+        print!("{{\"ok\":false,\"error\":{}}}", json_str(&e.to_string())); return;
+    }
+    let query = if list { String::new() } else { qparts.join(" ") };
+    if !list && query.trim().is_empty() {
+        print!("{{\"ok\":false,\"error\":\"empty query\"}}");
+        return;
+    }
+    let hits = if list {
+        // return all
+        match search_all(&conn) {
+            Ok(h) => h,
+            Err(e) => { print!("{{\"ok\":false,\"error\":{}}}", json_str(&e.to_string())); return; }
+        }
+    } else {
+        match search(&conn, &query, limit) {
+            Ok(h) => h,
+            Err(e) => { print!("{{\"ok\":false,\"error\":{}}}", json_str(&e.to_string())); return; }
+        }
+    };
+    let out = serde_json::json!({"ok": true, "query": query, "results": hits});
+    print!("{}", out);
+}
+
+fn search_all(conn: &Connection) -> rusqlite::Result<Vec<Hit>> {
+    let mut stmt = conn.prepare("SELECT question, answer, commands, tags, source FROM qa ORDER BY id")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut hits = Vec::new();
+    for row in rows {
+        let (question, answer, commands_json, _tags, source) = row?;
+        let commands: Vec<String> = serde_json::from_str(&commands_json).unwrap_or_default();
+        hits.push(Hit { question, answer, commands, score: 0, source });
+    }
+    Ok(hits)
+}
+
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"unknown error\"".to_string())
+}
