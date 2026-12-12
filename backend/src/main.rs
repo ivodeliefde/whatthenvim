@@ -46,7 +46,24 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
             seed_fallback(conn)?;
         }
     }
+    ensure_fts(conn);
     Ok(())
+}
+
+fn ensure_fts(conn: &Connection) {
+    // FTS5 index over the qa content for better ranking; kept in sync via rebuild.
+    let created = conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS qa_fts USING fts5(
+            question, answer, tags, commands, source, content='qa', content_rowid='id'
+        );"
+    ).is_ok();
+    if !created { return; }
+    // (re)populate when empty/missing
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM qa_fts", [], |r| r.get(0)).unwrap_or(0);
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0)).unwrap_or(0);
+    if n != total {
+        let _ = conn.execute_batch("INSERT INTO qa_fts(qa_fts) VALUES('rebuild');");
+    }
 }
 
 fn find_docdir(explicit: Option<&str>) -> Option<PathBuf> {
@@ -287,7 +304,7 @@ fn seed_fallback(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 fn tokenize(s: &str) -> Vec<String> {
-    let stop = ["how", "do", "the", "in", "to", "is", "my", "me", "of", "and", "or", "can", "what"];
+    let stop = ["how", "do", "the", "in", "to", "is", "my", "me", "of", "and", "or", "can", "what", "i", "a"];
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '/')
         .filter(|w| w.len() > 1 && !stop.contains(w))
@@ -301,7 +318,58 @@ fn token_forms(tok: &str) -> Vec<&str> {
     v
 }
 
+fn fts_query(query: &str) -> Option<String> {
+    let toks = tokenize(query);
+    if toks.is_empty() { return None; }
+    // quote tokens to avoid FTS syntax errors; add prefix wildcard for partials
+    let mut parts: Vec<String> = Vec::new();
+    for t in &toks {
+        let esc = t.replace('"', "");
+        if esc.is_empty() { continue; }
+        parts.push(format!("\"{}\"*", esc));
+    }
+    if parts.is_empty() { None } else { Some(parts.join(" OR ")) }
+}
+
 fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
+    // Prefer FTS5 (bm25 ranking) when available; fall back to simple token scan.
+    if let Some(hits) = search_fts(conn, query, limit) {
+        if !hits.is_empty() { return Ok(hits); }
+    }
+    search_scan(conn, query, limit)
+}
+
+fn search_fts(conn: &Connection, query: &str, limit: usize) -> Option<Vec<Hit>> {
+    let q = fts_query(query)?;
+    let mut stmt = conn.prepare(
+        "SELECT qa.question, qa.answer, qa.commands, qa.tags, qa.source, bm25(qa_fts, 5.0, 1.0, 3.0, 2.0, 1.0) AS rank
+         FROM qa_fts JOIN qa ON qa.id = qa_fts.rowid
+         WHERE qa_fts MATCH ?1
+         ORDER BY rank
+         LIMIT ?2"
+    ).ok()?;
+    let rows = stmt.query_map(params![q, limit as i64], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, f64>(5).unwrap_or(0.0),
+        ))
+    }).ok()?;
+    let mut hits: Vec<Hit> = Vec::new();
+    for row in rows.flatten() {
+        let (question, answer, commands_json, _tags, source, rank) = row;
+        let commands: Vec<String> = serde_json::from_str(&commands_json).unwrap_or_default();
+        // bm25 returns smaller (more negative) = better; invert for display score
+        let score = (-rank * 100.0) as i64;
+        hits.push(Hit { question, answer, commands, score, source });
+    }
+    Some(hits)
+}
+
+fn search_scan(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
     let tokens = tokenize(query);
     let mut stmt = conn.prepare("SELECT question, answer, commands, tags, source FROM qa")?;
     let rows = stmt.query_map([], |row| {
