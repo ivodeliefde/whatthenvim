@@ -39,27 +39,34 @@ Close the buffer
   normal buffer. Explicit targets ("close the window", "quit vim") skip the hint
   and get the real answer.
 
-## Install (lazy.nvim, builds the backend for you)
+## Install (lazy.nvim)
 
 ```lua
 {
   "ivodeliefde/whatthenvim",
-  build = "cargo build --release --locked --manifest-path backend/Cargo.toml",
+  build = "bash scripts/install.sh",
   config = function()
     require("whatthe").setup({ keymap = "<leader>wt" })
   end,
 }
 ```
 
-Needs a Rust toolchain (1.85+) once, to compile the backend. After that, the
-plugin is just Lua and SQLite having a quiet conversation.
+`scripts/install.sh` runs on install and update. It downloads the prebuilt
+`whatthe` binary for your Linux/macOS machine from the latest release, so you
+don't need a Rust toolchain. If there is no matching binary (or the download
+fails), it falls back to `cargo build` and asks for Rust 1.85+.
 
-### No Rust? Use a release binary
+Prefer to compile everything yourself? Point `build` at cargo instead:
 
-Grab `whatthe-linux-x86_64.tar.gz` / `whatthe-macos-*.tar.gz` from the
+```lua
+build = "cargo build --release --locked --manifest-path backend/Cargo.toml",
+```
+
+Not using lazy.nvim? Run `bash scripts/install.sh` once in the plugin directory,
+or grab a `whatthe-*.tar.gz` from the
 [latest release](https://github.com/ivodeliefde/whatthenvim/releases), extract
-`whatthe` somewhere on your `PATH` (e.g. `~/.local/bin`), and drop the `build`
-line from the spec. Same plugin, no compilation, no excuses.
+`whatthe` somewhere on your `PATH` (e.g. `~/.local/bin`), and skip the install
+step entirely.
 
 ## Config
 
@@ -73,9 +80,10 @@ require("whatthe").setup({
 })
 ```
 
-In the prompt: type a question, press Enter. Run the keymap (`<leader>?` by
-default) or `:WhatThe` again to ask something new; cancel the prompt to close
-the sidebar. One key, one habit.
+In the prompt: type a question, press Enter. The keymap (`<leader>?` by default)
+or `:WhatThe` closes the sidebar; press it again to ask something new, or
+`2<keymap>` to close and re-ask in one go. The same key dismisses an open prompt.
+One key, one habit.
 
 ## What it is not
 
