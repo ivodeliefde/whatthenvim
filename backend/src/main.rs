@@ -335,11 +335,19 @@ fn seed_fallback(conn: &Connection) -> rusqlite::Result<()> {
 
 fn tokenize(s: &str) -> Vec<String> {
     let stop = ["how", "do", "the", "in", "to", "is", "my", "me", "of", "and", "or", "can", "what", "i", "a"];
-    s.to_lowercase()
+    let mut toks: Vec<String> = s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '/')
         .filter(|w| w.len() > 1 && !stop.contains(w))
         .map(|w| w.to_string())
-        .collect()
+        .collect();
+    // "new tab" means a tab page; plain "tab" otherwise ranks the <Tab>/indent sections first
+    let page_verbs = ["new", "open", "close", "next", "previous", "switch", "move", "goto", "go"];
+    if toks.iter().any(|t| page_verbs.contains(&t.as_str())) {
+        for t in toks.iter_mut() {
+            if t == "tab" || t == "tabs" { *t = "tabpage".to_string(); }
+        }
+    }
+    toks
 }
 
 fn token_forms(tok: &str) -> Vec<String> {
@@ -492,7 +500,7 @@ fn context_hint(context: &str, query: &str) -> Option<Hit> {
     let closing = expanded.iter().any(|t| matches!(t.as_str(), "quit" | "exit" | "close" | "leave" | "bye" | "wq"));
     if !closing { return None; }
     // don't override an explicit target, e.g. "close the window" or "quit vim"
-    if expanded.iter().any(|t| matches!(t.as_str(), "window" | "split" | "tab" | "file" | "panel" | "terminal" | "other" | "vim" | "neovim" | "editor" | "all")) {
+    if expanded.iter().any(|t| matches!(t.as_str(), "window" | "split" | "tab" | "tabpage" | "file" | "panel" | "terminal" | "other" | "vim" | "neovim" | "editor" | "all")) {
         return None;
     }
     let (question, answer, commands): (&str, &str, Vec<&str>) = match context {
@@ -697,6 +705,8 @@ mod tests {
     fn tokenize_drops_stopwords_and_case() {
         assert_eq!(tokenize("How do I quit Vim?"), vec!["quit", "vim"]);
         assert!(tokenize("what is a").is_empty());
+        assert_eq!(tokenize("open a new tab"), vec!["open", "new", "tabpage"]);
+        assert_eq!(tokenize("indent with tabs"), vec!["indent", "with", "tabs"]);
     }
 
     #[test]

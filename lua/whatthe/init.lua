@@ -106,9 +106,11 @@ local function render_results(buf, results)
       local cmds = table.concat(r.commands or {}, "  ")
       local source_str = r.source and r.source ~= "" and string.format(" (%s)", r.source) or ""
       add(string.format(" %d. %s%s", i, r.question or "", source_str), "Title")
-      for l in (r.answer or ""):gmatch("[^\n]+") do
-        add("    " .. vim.trim(l), "Normal")
-      end
+      -- the manual sections are long; show only the first paragraph, <CR> opens the full help
+      local first = (r.answer or ""):match("^(.-)\n%s*\n") or r.answer or ""
+      first = vim.trim(first:gsub("%s+", " "))
+      if #first > 160 then first = first:sub(1, 157) .. "..." end
+      add("    " .. first, "Normal")
       add("    " .. cmds, "Special")
       if i < #results then add("") end
     end
