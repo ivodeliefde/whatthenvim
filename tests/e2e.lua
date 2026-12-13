@@ -153,7 +153,7 @@ preview(lines, 3)
 
 -- 2) fuzzy typo
 local d2, j2, l2 = ask("splitt window", "[Ss]plit")
-ok("fuzzy 'splitt window' returns split", j2:lower():match("split window") ~= nil or j2:lower():match("splitting windows") ~= nil, "done=" .. tostring(d2))
+ok("fuzzy 'splitt window' returns split", j2:lower():match("split a window") ~= nil, "done=" .. tostring(d2))
 ok("fuzzy split shows command", j2:match(":split") ~= nil or j2:match(":vsplit") ~= nil)
 
 -- 3) synonym exit -> quit

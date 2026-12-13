@@ -90,11 +90,13 @@ end
 
 local function render_results(buf, results)
   local lines = {}
+  local sources = {} -- per line, so <CR> anywhere on a result opens its help
   local highlights = {} -- {line, col_start, col_end, hl}
-  local function add(text, hl)
+  local function add(text, hl, src)
     -- nvim_buf_set_lines rejects items containing newlines
     for part in tostring(text):gmatch("[^\n]+") do
       table.insert(lines, part)
+      table.insert(sources, src or "")
       if hl then table.insert(highlights, { #lines - 1, 0, -1, hl }) end
     end
   end
@@ -103,18 +105,24 @@ local function render_results(buf, results)
     add("  No matches. Try different words (e.g. \"quit\", \"split\", \"search replace\").", "Comment")
   else
     for i, r in ipairs(results) do
-      local cmds = table.concat(r.commands or {}, "  ")
-      local source_str = r.source and r.source ~= "" and string.format(" (%s)", r.source) or ""
-      add(string.format(" %d. %s%s", i, r.question or "", source_str), "Title")
-      -- the manual sections are long; show only the first paragraph, <CR> opens the full help
+      local src = r.source or ""
+      -- stored questions are "Chapter - Section"; the section alone reads better
+      local title = (r.question or ""):gsub("^.- %- ", "", 1)
+      add(string.format(" %d. %s", i, title), "Title", src)
+      if r.commands and #r.commands > 0 then
+        add("    " .. table.concat(r.commands, "  "), "Special", src)
+      end
+      -- the manual sections are long; show only the first sentence, <CR> opens the full help
       local first = (r.answer or ""):match("^(.-)\n%s*\n") or r.answer or ""
       first = vim.trim(first:gsub("%s+", " "))
-      if #first > 160 then first = first:sub(1, 157) .. "..." end
-      add("    " .. first, "Normal")
-      add("    " .. cmds, "Special")
+      first = first:match("^(.-[.!?])%s") or first
+      if #first > 100 then first = first:sub(1, 97) .. "..." end
+      local where = (src ~= "" and src ~= "context" and src ~= "fallback") and ("  (" .. src .. ")") or ""
+      add("    " .. first .. where, "Comment", src)
       if i < #results then add("") end
     end
   end
+  vim.b[buf].whatthe_sources = sources
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
@@ -165,9 +173,9 @@ local function ensure_sidebar(context)
   vim.wo[win].winbar = sidebar_title(context)
   
   vim.keymap.set("n", "<CR>", function()
-    local line = vim.api.nvim_get_current_line()
-    local tag = line:match("%(%S+ ([%d.]+)%)$")
-    if tag then
+    local src = (vim.b[buf].whatthe_sources or {})[vim.fn.line(".")] or ""
+    local tag = src:match("(%S+)$")
+    if tag and src ~= "context" and src ~= "fallback" then
       close_sidebar()
       vim.cmd("help " .. tag)
     end

@@ -48,7 +48,8 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
             .unwrap_or_default()
     };
     let dir = find_docdir(docdir);
-    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), doc_mtime(d)));
+    // bump the prefix when the seeded content changes so existing databases reseed
+    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v3 {}", doc_mtime(d))));
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
     // Without docs we keep whatever is stored; only reseed when the docs actually changed.
     let docs_changed = cur
@@ -61,6 +62,7 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
         if n == 0 {
             seed_fallback(&tx)?;
         }
+        seed_extras(&tx)?;
         if let Some((d, m)) = cur {
             tx.execute("INSERT OR REPLACE INTO meta VALUES ('docdir', ?1), ('docmtime', ?2)", params![d, m])?;
         }
@@ -111,7 +113,7 @@ fn find_docdir(explicit: Option<&str>) -> Option<PathBuf> {
         .args([
             "--clean",
             "--headless",
-            "+lua print(vim.api.nvim_get_runtime_file('doc/usr_01.txt', false)[1] or '')",
+            "+lua io.stdout:write(vim.api.nvim_get_runtime_file('doc/usr_01.txt', false)[1] or '')",
             "+qa",
         ])
         .output()
@@ -245,7 +247,9 @@ fn parse_section_heading(line: &str) -> Option<(String, String)> {
     let b = parts.next().unwrap_or("");
     if a.is_empty() || b.is_empty() || parts.next().is_some() { return None; }
     if !a.chars().all(|c| c.is_ascii_digit()) || !b.chars().all(|c| c.is_ascii_digit()) { return None; }
-    let heading = rest[end+1..].trim().to_string();
+    // drop trailing help tags: "Substitution\t\t*find-replace*" -> "Substitution"
+    let after = &rest[end + 1..];
+    let heading = after[..after.find('*').unwrap_or(after.len())].trim().to_string();
     if heading.is_empty() { return None; }
     Some((tag.to_string(), heading))
 }
@@ -307,11 +311,31 @@ fn looks_like_command(s: &str) -> bool {
     if s.contains(' ') {
         return s.starts_with(':') && s.len() < 25;
     }
-    let has_cmd = s.chars().any(|c| c.is_ascii_digit() || ":<>@#%$^*[]{}'`/?!.-_=+\"".contains(c))
-        || s.chars().any(|c| c.is_ascii_uppercase());
-    let is_short = s.chars().all(|c| c.is_ascii_alphabetic()) && s.len() <= 4;
-    let is_ctrl = s.starts_with("<") && s.ends_with(">");
-    has_cmd || is_short || is_ctrl
+    // Ex commands: ":wq", ":q!", ":%s/a/b/g"
+    if let Some(rest) = s.strip_prefix(':') {
+        return rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '%');
+    }
+    // key notation, possibly followed by keys: "<C-r>", "<C-w>v"
+    if s.starts_with('<') && s.contains('>') {
+        return s.len() > 2;
+    }
+    if s.chars().all(|c| c.is_ascii_digit()) || s.starts_with('-') || s.contains("//") {
+        return false;
+    }
+    let first = s.chars().next().unwrap_or(' ');
+    if s.len() > 2 && s.chars().all(|c| c == first) && !first.is_ascii_alphabetic() {
+        return false; // "====", "----"
+    }
+    if matches!(s, "to" | "me" | "of" | "on" | "in" | "is" | "it" | "at" | "an" | "as" | "be" | "by" | "or" | "no" | "so" | "up" | "we" | "if") {
+        return false;
+    }
+    // optional count, then a few keys: "3w", "dd", "gU", "ciw"
+    let keys = s.trim_start_matches(|c: char| c.is_ascii_digit());
+    if keys.is_empty() || keys.len() > 4 { return false; }
+    if keys.len() >= 3 && keys.chars().all(|c| c.is_ascii_lowercase()) {
+        return "dcyvgz".contains(keys.chars().next().unwrap_or(' '));
+    }
+    !keys.chars().any(|c| c.is_ascii_digit())
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -330,6 +354,24 @@ fn seed_fallback(conn: &Connection) -> rusqlite::Result<()> {
     ];
     let mut stmt = conn.prepare("INSERT INTO qa(question, answer, commands, tags, source) VALUES (?1, ?2, ?3, ?4, 'fallback')")?;
     for (q, a, c, t) in items { stmt.execute(params![q, a, c.trim(), t])?; }
+    Ok(())
+}
+
+// Common tasks the user manual doesn't cover (LSP, commenting). Source ends in a help tag.
+fn seed_extras(conn: &Connection) -> rusqlite::Result<()> {
+    let lsp = "lsp.txt lsp-defaults";
+    let items: Vec<(&str, &str, &str, &str, &str)> = vec![
+        ("Go to definition", "Jump to where the symbol under the cursor is defined (needs a language server).", r##"["<C-]>", ":lua vim.lsp.buf.definition()"]"##, "jump definition declaration lsp", lsp),
+        ("Rename a symbol", "Rename the symbol under the cursor across the project.", r##"["grn"]"##, "rename symbol variable refactor lsp", lsp),
+        ("Find references", "List all references to the symbol under the cursor.", r##"["grr"]"##, "references usages find lsp", lsp),
+        ("Go to implementation", "Jump to the implementation of the symbol under the cursor.", r##"["gri"]"##, "implementation jump lsp", lsp),
+        ("Code action", "Show code actions (quick fixes) for the cursor position.", r##"["gra"]"##, "code action quickfix fix lsp", lsp),
+        ("Show documentation", "Show hover documentation for the symbol under the cursor.", r##"["K"]"##, "hover documentation docs signature lsp", lsp),
+        ("Show diagnostics", "Show the diagnostic under the cursor, or jump to the next/previous one.", r##"["<C-w>d", "]d", "[d"]"##, "diagnostics errors warnings lsp", lsp),
+        ("Comment lines", "Toggle comment on the current line, or on a selection in Visual mode.", r##"["gcc", "gc"]"##, "comment uncomment toggle", "various.txt commenting"),
+    ];
+    let mut stmt = conn.prepare("INSERT INTO qa(question, answer, commands, tags, source) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+    for (q, a, c, t, s) in items { stmt.execute(params![q, a, c, t, s])?; }
     Ok(())
 }
 
@@ -497,7 +539,38 @@ fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<
 // The manual DB has no dashboard/explorer/terminal sections, so search can't cover these.
 fn context_hint(context: &str, query: &str) -> Option<Hit> {
     let expanded = expand_tokens(&tokenize(query));
-    let closing = expanded.iter().any(|t| matches!(t.as_str(), "quit" | "exit" | "close" | "leave" | "bye" | "wq"));
+    let has = |words: &[&str]| expanded.iter().any(|t| words.contains(&t.as_str()));
+    let closing = has(&["quit", "exit", "close", "leave", "bye", "wq"]);
+    let leaving = closing || has(&["escape", "esc", "stop", "normal"]);
+    // mode questions go first: "exit insert mode" is about <Esc>, not :wq
+    let mode: Option<(&str, &str, Vec<&str>)> = if has(&["insert"]) && leaving {
+        Some(("Leave insert mode", "Press <Esc> (or <C-[>) to go back to Normal mode.", vec!["<Esc>", "<C-[>"]))
+    } else if has(&["visual", "selection"]) {
+        if has(&["copy", "yank"]) {
+            Some(("Copy the selection", "In Visual mode, press y to yank the selection.", vec!["y"]))
+        } else if has(&["delete", "remove", "cut"]) {
+            Some(("Delete the selection", "In Visual mode, press d to delete the selection.", vec!["d"]))
+        } else if has(&["indent", "unindent", "outdent"]) {
+            Some(("Indent the selection", "In Visual mode, press > to indent or < to unindent.", vec![">", "<"]))
+        } else if leaving {
+            Some(("Leave visual mode", "Press <Esc> to go back to Normal mode.", vec!["<Esc>"]))
+        } else {
+            None
+        }
+    } else if context == "terminal" && has(&["normal", "escape", "esc", "scroll"]) {
+        Some(("Leave terminal mode", "Press <C-\\><C-n> to go to Normal mode, then scroll or copy as usual.", vec!["<C-\\><C-n>"]))
+    } else {
+        None
+    };
+    if let Some((question, answer, commands)) = mode {
+        return Some(Hit {
+            question: question.to_string(),
+            answer: answer.to_string(),
+            commands: commands.iter().map(|s| s.to_string()).collect(),
+            score: 1000,
+            source: "context".to_string(),
+        });
+    }
     if !closing { return None; }
     // don't override an explicit target, e.g. "close the window" or "quit vim"
     if expanded.iter().any(|t| matches!(t.as_str(), "window" | "split" | "tab" | "tabpage" | "file" | "panel" | "terminal" | "other" | "vim" | "neovim" | "editor" | "all")) {
@@ -749,6 +822,20 @@ mod tests {
         assert_eq!(context_hint("dashboard", "save the file"), None);
         let buffer = context_hint("buffer", "close it").unwrap();
         assert_eq!(buffer.commands[0], ":wq");
+        assert_eq!(context_hint("buffer", "how do I exit insert mode").unwrap().commands[0], "<Esc>");
+        assert_eq!(context_hint("", "copy visual selection").unwrap().commands, vec!["y"]);
+        assert_eq!(context_hint("terminal", "scroll up").unwrap().commands, vec!["<C-\\><C-n>"]);
+        assert_eq!(context_hint("buffer", "insert a line"), None);
+    }
+
+    #[test]
+    fn junk_is_not_a_command() {
+        for junk in ["====", "to", "//", "file", "one", "me", "thirty4", "2001", "-o"] {
+            assert!(!looks_like_command(junk), "{junk}");
+        }
+        for ok in ["dd", ":q!", "<C-w>v", "3w", "G", "ciw", ">>"] {
+            assert!(looks_like_command(ok), "{ok}");
+        }
     }
 
     #[test]
@@ -758,6 +845,10 @@ mod tests {
             Some(("03.1".to_string(), "Word movement".to_string()))
         );
         assert_eq!(parse_section_heading("*intro*"), None);
+        assert_eq!(
+            parse_section_heading("*10.2*\tSubstitution\t\t*find-replace*"),
+            Some(("10.2".to_string(), "Substitution".to_string()))
+        );
         assert_eq!(parse_section_heading("plain text"), None);
     }
 
