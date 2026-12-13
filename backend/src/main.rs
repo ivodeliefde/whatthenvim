@@ -31,23 +31,58 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
             id INTEGER PRIMARY KEY,
             question TEXT NOT NULL,
             answer TEXT NOT NULL,
-            commands TEXT NOT NULL, -- json array of strings
+            commands TEXT NOT NULL,
             tags TEXT NOT NULL DEFAULT '',
             source TEXT NOT NULL DEFAULT ''
         );
-        CREATE INDEX IF NOT EXISTS idx_qa_question ON qa(question);",
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_qa_question ON qa(question);"
     )?;
-    // migration for existing dbs without source column
     let _ = conn.execute("ALTER TABLE qa ADD COLUMN source TEXT NOT NULL DEFAULT ''", []);
+    
+    // Check if docs changed: compare stored docdir and mtime of key files
+    let needs_rebuild = {
+        let cur_docdir = find_docdir(docdir).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let stored: (String, String) = conn.query_row(
+            "SELECT value FROM meta WHERE key='docdir' OR key='docmtime' ORDER BY key DESC",
+            [],
+            |row| Ok((row.get::<_, String>(0).unwrap_or_default(), row.get::<_, String>(1).unwrap_or_default()))
+        ).unwrap_or((String::new(), String::new()));
+        
+        cur_docdir.is_empty() || cur_docdir != stored.0 || doc_mtime(&cur_docdir) != stored.1
+    };
+    
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
-    if count == 0 {
+    if count == 0 || needs_rebuild {
+        conn.execute("DELETE FROM qa", [])?;
         let n = seed_from_docs(conn, docdir);
-        if n == 0 {
+        if n > 0 {
+            if let Some(d) = find_docdir(docdir) {
+                let mtime = doc_mtime(&d.to_string_lossy());
+                let _ = conn.execute("DELETE FROM meta WHERE key IN ('docdir', 'docmtime')", []);
+                let _ = conn.execute("INSERT INTO meta VALUES ('docdir', ?1), ('docmtime', ?2)", params![d.to_string_lossy().to_string(), mtime]);
+            }
+        } else {
             seed_fallback(conn)?;
         }
     }
     ensure_fts(conn);
     Ok(())
+}
+
+fn doc_mtime(dir: &std::path::Path) -> String {
+    // simple check: mtime of usr_01.txt (always present)
+    if let Ok(meta) = std::fs::metadata(dir.join("usr_01.txt")) {
+        if let Ok(mtime) = meta.modified() {
+            if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                return dur.as_secs().to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 fn ensure_fts(conn: &Connection) {
@@ -433,13 +468,29 @@ fn fuzzy_match(tok: &str, hay: &str) -> bool {
 }
 
 fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
-    // Prefer FTS5 (bm25 ranking, synonym-expanded) then fall back to fuzzy scan.
-    if let Some(hits) = search_fts(conn, query, limit)
-        && !hits.is_empty()
-    {
-        return Ok(hits);
+    // Try FTS5 first; if score is weak, merge in fuzzy scan for typo tolerance.
+    let mut fts_hits = search_fts(conn, query, limit).unwrap_or_default();
+    
+    // If FTS found nothing or top result has weak score (<100), also run fuzzy scan
+    let needs_fuzzy = fts_hits.is_empty() || (fts_hits.first().map(|h| h.score).unwrap_or(0) < 100);
+    
+    if !needs_fuzzy {
+        return Ok(fts_hits);
     }
-    search_scan(conn, query, limit)
+    
+    let scan_hits = search_scan(conn, query, limit)?;
+    
+    // Merge scan results, keeping FTS deduped
+    let mut seen: std::collections::HashSet<String> = fts_hits.iter().map(|h| h.question.clone()).collect();
+    for hit in scan_hits {
+        if seen.insert(hit.question.clone()) {
+            fts_hits.push(hit);
+        }
+    }
+    
+    fts_hits.sort_by(|a, b| b.score.cmp(&a.score));
+    fts_hits.truncate(limit);
+    Ok(fts_hits)
 }
 
 // Small rules-based answers for "close/quit this" in the UI the user is currently in.

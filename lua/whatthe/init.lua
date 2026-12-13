@@ -104,7 +104,8 @@ local function render_results(buf, results, query)
   else
     for i, r in ipairs(results) do
       local cmds = table.concat(r.commands or {}, "  ")
-      add(string.format(" %d. %s", i, r.question or ""), "Title")
+      local source_str = r.source and r.source ~= "" and string.format(" (%s)", r.source) or ""
+      add(string.format(" %d. %s%s", i, r.question or "", source_str), "Title")
       local ans = (r.answer or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
       add("    " .. ans, "Normal")
       add("    " .. cmds, "Special")
@@ -117,12 +118,12 @@ local function render_results(buf, results, query)
   local ns = vim.api.nvim_create_namespace("whatthe")
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   for _, h in ipairs(highlights) do
-    pcall(vim.api.nvim_buf_add_highlight, buf, ns, h[4], h[1], h[2], h[3])
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns, h[1], h[2], { end_col = h[3], hl_group = h[4] })
   end
 end
 
 -- Results live in a single right-hand sidebar: code stays visible and focused.
-local state = { win = nil, buf = nil }
+local state = { win = nil, buf = nil, augroup = vim.api.nvim_create_augroup("whatthe", { clear = true }) }
 
 local function close_sidebar()
   local win = state.win
@@ -151,7 +152,6 @@ local function ensure_sidebar(context)
   vim.bo[buf].modifiable = false
 
   local width = math.max(30, math.min(48, math.floor(vim.o.columns * 0.28)))
-  -- enter=false keeps focus in the code window (the sidebar is reference, not a place)
   local win = vim.api.nvim_open_win(buf, false, { split = "right", win = 0, width = width })
   vim.wo[win].winfixwidth = true
   vim.wo[win].wrap = true
@@ -160,8 +160,19 @@ local function ensure_sidebar(context)
   vim.wo[win].signcolumn = "no"
   vim.wo[win].foldcolumn = "0"
   vim.wo[win].winbar = sidebar_title(context)
+  
+  vim.keymap.set("n", "<CR>", function()
+    local line = vim.api.nvim_get_current_line()
+    local source = line:match("%(([^)]+)%)")
+    if source then
+      close_sidebar()
+      vim.cmd("help " .. source)
+    end
+  end, { buffer = buf, silent = true })
+  
   state.win, state.buf = win, buf
   vim.api.nvim_create_autocmd("WinClosed", {
+    group = state.augroup,
     callback = function(args)
       if state.win and tonumber(args.match) == state.win then state.win, state.buf = nil, nil end
     end,
