@@ -39,72 +39,60 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_qa_question ON qa(question);"
+        DROP INDEX IF EXISTS idx_qa_question;"
     )?;
     let _ = conn.execute("ALTER TABLE qa ADD COLUMN source TEXT NOT NULL DEFAULT ''", []);
-    
-    // Check if docs changed: compare stored docdir and mtime of key files
-    let needs_rebuild = {
-        let cur_docdir = find_docdir(docdir).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-        let (stored_dir, stored_mtime) = {
-            let mut stmt = conn.prepare("SELECT value FROM meta WHERE key IN ('docdir', 'docmtime') ORDER BY key").ok();
-            if let Some(mut s) = stmt {
-                let result = s.query_map([], |row| row.get::<_, String>(0));
-                let mut vals: Vec<String> = vec![];
-                if let Ok(rows) = result {
-                    for row in rows.flatten() { vals.push(row); }
-                }
-                (vals.get(0).cloned().unwrap_or_default(), vals.get(1).cloned().unwrap_or_default())
-            } else {
-                (String::new(), String::new())
-            }
-        };
-        
-        cur_docdir.is_empty() || cur_docdir != stored_dir || doc_mtime(&cur_docdir) != stored_mtime
+
+    let meta = |key: &str| -> String {
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .unwrap_or_default()
     };
-    
+    let dir = find_docdir(docdir);
+    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), doc_mtime(d)));
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
-    if count == 0 || needs_rebuild {
-        conn.execute("DELETE FROM qa", [])?;
-        let n = seed_from_docs(conn, docdir);
-        if n > 0 {
-            if let Some(d) = find_docdir(docdir) {
-                let mtime = doc_mtime(&d.to_string_lossy());
-                let _ = conn.execute("DELETE FROM meta WHERE key IN ('docdir', 'docmtime')", []);
-                let _ = conn.execute("INSERT INTO meta VALUES ('docdir', ?1), ('docmtime', ?2)", params![d.to_string_lossy().to_string(), mtime]);
-            }
-        } else {
-            seed_fallback(conn)?;
+    // Without docs we keep whatever is stored; only reseed when the docs actually changed.
+    let docs_changed = cur
+        .as_ref()
+        .is_some_and(|(d, m)| *d != meta("docdir") || *m != meta("docmtime"));
+    if count == 0 || docs_changed {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM qa", [])?;
+        let n = dir.as_deref().map_or(0, |d| seed_from_docs(&tx, d));
+        if n == 0 {
+            seed_fallback(&tx)?;
         }
+        if let Some((d, m)) = cur {
+            tx.execute("INSERT OR REPLACE INTO meta VALUES ('docdir', ?1), ('docmtime', ?2)", params![d, m])?;
+        }
+        tx.commit()?;
+        ensure_fts(conn, true);
+    } else {
+        ensure_fts(conn, false);
     }
-    ensure_fts(conn);
     Ok(())
 }
 
 fn doc_mtime(dir: &std::path::Path) -> String {
-    // simple check: mtime of usr_01.txt (always present)
-    if let Ok(meta) = std::fs::metadata(dir.join("usr_01.txt")) {
-        if let Ok(mtime) = meta.modified() {
-            if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
-                return dur.as_secs().to_string();
-            }
-        }
-    }
-    String::new()
+    // usr_01.txt is always present and changes whenever nvim's runtime docs are updated
+    std::fs::metadata(dir.join("usr_01.txt"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().to_string())
+        .unwrap_or_default()
 }
 
-fn ensure_fts(conn: &Connection) {
-    // FTS5 index over the qa content for better ranking; kept in sync via rebuild.
+fn ensure_fts(conn: &Connection, force: bool) {
+    // FTS5 index over the qa content for better ranking; rebuilt after every reseed.
     let created = conn.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS qa_fts USING fts5(
             question, answer, tags, commands, source, content='qa', content_rowid='id'
         );"
     ).is_ok();
     if !created { return; }
-    // (re)populate when empty/missing
     let n: i64 = conn.query_row("SELECT COUNT(*) FROM qa_fts", [], |r| r.get(0)).unwrap_or(0);
     let total: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0)).unwrap_or(0);
-    if n != total {
+    if force || n != total {
         let _ = conn.execute_batch("INSERT INTO qa_fts(qa_fts) VALUES('rebuild');");
     }
 }
@@ -144,12 +132,8 @@ fn find_docdir(explicit: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-fn seed_from_docs(conn: &Connection, docdir: Option<&str>) -> usize {
-    let dir = match find_docdir(docdir) {
-        Some(d) => d,
-        None => return 0,
-    };
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+fn seed_from_docs(conn: &Connection, dir: &std::path::Path) -> usize {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -774,6 +758,30 @@ mod tests {
         assert!(cmds.contains(&":wq".to_string()));
         assert!(cmds.contains(&":q".to_string()));
         assert_eq!(cmds.iter().filter(|c| c.as_str() == "G").count(), 1);
+    }
+
+    #[test]
+    fn reseeds_and_reindexes_when_docs_change() {
+        let dir = std::env::temp_dir().join(format!("whatthe-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |body: &str| {
+            std::fs::write(dir.join("usr_01.txt"), format!("About the manuals\n\n*01.1*\tIntro\n\n{body}\n")).unwrap();
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        let d = dir.to_str().unwrap();
+
+        write("old text about zebras");
+        ensure_db(&conn, Some(d)).unwrap();
+        assert!(!search_fts(&conn, "zebras", 5).unwrap().is_empty());
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write("new text about giraffes");
+        ensure_db(&conn, Some(d)).unwrap();
+        assert!(search_fts(&conn, "zebras", 5).unwrap().is_empty());
+        let hits = search_fts(&conn, "giraffes", 5).unwrap();
+        assert_eq!(hits[0].source, "usr_01.txt 01.1");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

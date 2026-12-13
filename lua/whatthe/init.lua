@@ -88,7 +88,7 @@ local function run_query(query, context, cb)
   end)
 end
 
-local function render_results(buf, results, query)
+local function render_results(buf, results)
   local lines = {}
   local highlights = {} -- {line, col_start, col_end, hl}
   local function add(text, hl)
@@ -106,8 +106,9 @@ local function render_results(buf, results, query)
       local cmds = table.concat(r.commands or {}, "  ")
       local source_str = r.source and r.source ~= "" and string.format(" (%s)", r.source) or ""
       add(string.format(" %d. %s%s", i, r.question or "", source_str), "Title")
-      local ans = (r.answer or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-      add("    " .. ans, "Normal")
+      for l in (r.answer or ""):gmatch("[^\n]+") do
+        add("    " .. vim.trim(l), "Normal")
+      end
       add("    " .. cmds, "Special")
       if i < #results then add("") end
     end
@@ -163,10 +164,10 @@ local function ensure_sidebar(context)
   
   vim.keymap.set("n", "<CR>", function()
     local line = vim.api.nvim_get_current_line()
-    local source = line:match("%(([^)]+)%)")
-    if source then
+    local tag = line:match("%(%S+ ([%d.]+)%)$")
+    if tag then
       close_sidebar()
-      vim.cmd("help " .. source)
+      vim.cmd("help " .. tag)
     end
   end, { buffer = buf, silent = true })
   
@@ -257,18 +258,22 @@ function M.open()
         set_lines(buf, { "  Error: " .. err })
         return
       end
-      render_results(buf, results, q)
+      render_results(buf, results)
     end)
   end)
 end
 
 function M.setup(opts)
+  -- setup runs twice (plugin/ then the user's config): drop the previous keymap first
+  if M._mapped then pcall(vim.keymap.del, "n", M._mapped) end
+  M._mapped = nil
   M.config = vim.tbl_deep_extend("force", M.config, opts or {})
   vim.api.nvim_create_user_command("WhatThe", function() M.open() end, {
     desc = "Ask a natural language nvim question",
   })
   if M.config.keymap and M.config.keymap ~= "" then
     vim.keymap.set("n", M.config.keymap, function() M.open() end, { desc = "WhatThe: ask nvim question", silent = true })
+    M._mapped = M.config.keymap
   end
 end
 
