@@ -46,13 +46,21 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
     // Check if docs changed: compare stored docdir and mtime of key files
     let needs_rebuild = {
         let cur_docdir = find_docdir(docdir).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-        let stored: (String, String) = conn.query_row(
-            "SELECT value FROM meta WHERE key='docdir' OR key='docmtime' ORDER BY key DESC",
-            [],
-            |row| Ok((row.get::<_, String>(0).unwrap_or_default(), row.get::<_, String>(1).unwrap_or_default()))
-        ).unwrap_or((String::new(), String::new()));
+        let (stored_dir, stored_mtime) = {
+            let mut stmt = conn.prepare("SELECT value FROM meta WHERE key IN ('docdir', 'docmtime') ORDER BY key").ok();
+            if let Some(mut s) = stmt {
+                let result = s.query_map([], |row| row.get::<_, String>(0));
+                let mut vals: Vec<String> = vec![];
+                if let Ok(rows) = result {
+                    for row in rows.flatten() { vals.push(row); }
+                }
+                (vals.get(0).cloned().unwrap_or_default(), vals.get(1).cloned().unwrap_or_default())
+            } else {
+                (String::new(), String::new())
+            }
+        };
         
-        cur_docdir.is_empty() || cur_docdir != stored.0 || doc_mtime(&cur_docdir) != stored.1
+        cur_docdir.is_empty() || cur_docdir != stored_dir || doc_mtime(&cur_docdir) != stored_mtime
     };
     
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
