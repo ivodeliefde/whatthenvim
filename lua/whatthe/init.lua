@@ -121,17 +121,18 @@ local function render_results(buf, results, query)
   end
 end
 
--- Results live in one reusable right-hand sidebar: code stays visible and focused.
-local state = { win = nil, buf = nil, context = nil }
+-- Results live in a single right-hand sidebar: code stays visible and focused.
+local state = { win = nil, buf = nil }
 
 local function close_sidebar()
   local win = state.win
-  state.win, state.buf, state.context = nil, nil, nil
+  state.win, state.buf = nil, nil
   if win and vim.api.nvim_win_is_valid(win) then pcall(vim.api.nvim_win_close, win, true) end
 end
 
 local function sidebar_title(context)
-  return string.format(" whatthe · %s · q close ", context or "buffer")
+  local key = M.config.keymap ~= "" and M.config.keymap or ":WhatThe"
+  return string.format(" What the?! · %s · %s close ", context or "buffer", key)
 end
 
 local function sidebar_reusable()
@@ -142,13 +143,6 @@ local function sidebar_reusable()
 end
 
 local function ensure_sidebar(context)
-  if sidebar_reusable() then
-    vim.wo[state.win].winbar = sidebar_title(context)
-    state.context = context
-    -- no code to keep focused on the dashboard, and its q mapping would quit nvim
-    if context == "dashboard" then vim.api.nvim_set_current_win(state.win) end
-    return state.win, state.buf
-  end
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "wipe"
@@ -157,9 +151,8 @@ local function ensure_sidebar(context)
   vim.bo[buf].modifiable = false
 
   local width = math.max(30, math.min(48, math.floor(vim.o.columns * 0.28)))
-  -- enter=false keeps focus in the code window; the dashboard has no code and
-  -- its q mapping quits nvim, so focus the sidebar there
-  local win = vim.api.nvim_open_win(buf, context == "dashboard", { split = "right", win = 0, width = width })
+  -- enter=false keeps focus in the code window (the sidebar is reference, not a place)
+  local win = vim.api.nvim_open_win(buf, false, { split = "right", win = 0, width = width })
   vim.wo[win].winfixwidth = true
   vim.wo[win].wrap = true
   vim.wo[win].number = false
@@ -167,9 +160,7 @@ local function ensure_sidebar(context)
   vim.wo[win].signcolumn = "no"
   vim.wo[win].foldcolumn = "0"
   vim.wo[win].winbar = sidebar_title(context)
-  vim.keymap.set("n", "q", close_sidebar, { buffer = buf, nowait = true, silent = true })
-  vim.keymap.set("n", "<Esc>", close_sidebar, { buffer = buf, nowait = true, silent = true })
-  state.win, state.buf, state.context = win, buf, context
+  state.win, state.buf = win, buf
   vim.api.nvim_create_autocmd("WinClosed", {
     callback = function(args)
       if state.win and tonumber(args.match) == state.win then state.win, state.buf = nil, nil end
@@ -185,14 +176,13 @@ local function set_lines(buf, lines)
 end
 
 function M.open()
-  vim.ui.input({ prompt = "whatthe: " }, function(input)
+  -- one entry point: always ask a new question; an open sidebar is replaced,
+  -- and cancelling the prompt (Esc/empty) leaves it closed
+  if sidebar_reusable() then close_sidebar() end
+  vim.ui.input({ prompt = "What the?! " }, function(input)
     local q = vim.trim(input or "")
     if q == "" then return end
     local ctx = current_context()
-    -- asking from the sidebar itself keeps the context it was opened from
-    if state.buf and state.context and vim.api.nvim_get_current_buf() == state.buf then
-      ctx = state.context
-    end
     local _, buf = ensure_sidebar(ctx)
     set_lines(buf, { "  Searching..." })
     run_query(q, ctx, function(results, err)

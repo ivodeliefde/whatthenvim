@@ -15,11 +15,10 @@ Close the buffer
 
 ## How it works (roughly)
 
-- `lua/whatthe/` asks via `vim.ui.input` and shows answers in a small reusable
-  right-hand sidebar. Your code window keeps focus, so you can read the hint and
-  apply it without losing your place. `q`/`Esc` in the sidebar closes it. On the
-  dashboard the sidebar takes focus instead, because `q` there would quit nvim —
-  we've all learned that the hard way.
+- `lua/whatthe/` asks via `vim.ui.input` ("What the?! ") and shows answers in a
+  small right-hand sidebar. Your current window keeps focus, so you can read the
+  hint and apply it without losing your place. Pressing the keymap again closes
+  the old sidebar and asks a new question; cancel the prompt to just dismiss it.
   Default keymap: `<leader>?`, command: `:WhatThe`. Both are configurable.
 - `backend/` is a tiny Rust CLI that stores and searches Q&A entries in a local
   SQLite DB (`~/.local/share/nvim/whatthe.db`). No server, no account, no
@@ -72,7 +71,9 @@ require("whatthe").setup({
 })
 ```
 
-In the prompt: type a question, press Enter. `q`/`Esc` closes the sidebar.
+In the prompt: type a question, press Enter. Run the keymap (`<leader>?` by
+default) or `:WhatThe` again to ask something new; cancel the prompt to close
+the sidebar. One key, one habit.
 
 ## What it is not
 
