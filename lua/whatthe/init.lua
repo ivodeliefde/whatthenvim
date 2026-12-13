@@ -175,12 +175,64 @@ local function set_lines(buf, lines)
   vim.bo[buf].modifiable = false
 end
 
+-- The question bar is our own float so the keymap can dismiss it from inside.
+local prompt = { win = nil }
+
+local function close_prompt()
+  local win = prompt.win
+  prompt.win = nil
+  if win and vim.api.nvim_win_is_valid(win) then pcall(vim.api.nvim_win_close, win, true) end
+end
+
+local function ask(cb)
+  if prompt.win and vim.api.nvim_win_is_valid(prompt.win) then close_prompt() end
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].swapfile = false
+  local width = math.max(40, math.min(80, math.floor(vim.o.columns * 0.45)))
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = "editor",
+    style = "minimal",
+    border = "rounded",
+    row = math.max(0, math.floor(vim.o.lines * 0.22)),
+    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+    width = width,
+    height = 1,
+    title = " What the?! ",
+    title_pos = "left",
+  })
+  prompt.win = win
+  local function submit()
+    local line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+    close_prompt()
+    cb(vim.trim(line))
+  end
+  local function cancel() close_prompt() end
+  local map = { buffer = buf, silent = true }
+  vim.keymap.set({ "n", "i" }, "<CR>", submit, map)
+  vim.keymap.set("i", "<C-c>", cancel, map)
+  vim.keymap.set({ "n", "i" }, "<Esc>", cancel, map)
+  if M.config.keymap and M.config.keymap ~= "" then
+    -- shortcut: the key doubles as prompt cancel, so typing its chars (" wt" with a
+    -- space leader) dismisses the prompt; switch to a dedicated cancel key if that bites
+    vim.keymap.set({ "n", "i" }, M.config.keymap, cancel, map)
+  end
+  vim.cmd("startinsert")
+end
+
 function M.open()
-  -- one entry point: always ask a new question; an open sidebar is replaced,
-  -- and cancelling the prompt (Esc/empty) leaves it closed
-  if sidebar_reusable() then close_sidebar() end
-  vim.ui.input({ prompt = "What the?! " }, function(input)
-    local q = vim.trim(input or "")
+  if prompt.win and vim.api.nvim_win_is_valid(prompt.win) then
+    close_prompt()
+    return
+  end
+  if sidebar_reusable() then
+    -- one press closes the sidebar, it stays closed; 2<keymap> closes and re-asks
+    local reopen = (vim.v.count or 0) >= 2
+    close_sidebar()
+    if not reopen then return end
+  end
+  ask(function(q)
     if q == "" then return end
     local ctx = current_context()
     local _, buf = ensure_sidebar(ctx)

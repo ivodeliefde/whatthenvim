@@ -6,7 +6,7 @@ Ask in plain English, get the matching commands back in a quiet sidebar, then
 type them yourself like a grown-up. Nothing is executed. Nothing is judged.
 
 ```
-whatthe: how do I quit this thing?
+What the?! how do I quit this thing?
 
 Close the buffer
   Save and quit with :wq, quit with :q, or close just this buffer with :bd.
@@ -15,11 +15,13 @@ Close the buffer
 
 ## How it works (roughly)
 
-- `lua/whatthe/` asks via `vim.ui.input` ("What the?! ") and shows answers in a
-  small right-hand sidebar. Your current window keeps focus, so you can read the
-  hint and apply it without losing your place. Pressing the keymap again closes
-  the old sidebar and asks a new question; cancel the prompt to just dismiss it.
-  Default keymap: `<leader>?`, command: `:WhatThe`. Both are configurable.
+- `lua/whatthe/` opens a small floating question bar ("What the?! ") and shows
+  answers in a quiet right-hand sidebar. Your current window keeps focus, so you
+  can read the hint and apply it without losing your place. One press of the
+  keymap closes the sidebar (and leaves it closed); press it again to ask a new
+  question, or use `2<keymap>` to close and re-ask in one go. The same key also
+  dismisses the question bar if you opened it by mistake. Default keymap:
+  `<leader>?`, command: `:WhatThe`. Both are configurable.
 - `backend/` is a tiny Rust CLI that stores and searches Q&A entries in a local
   SQLite DB (`~/.local/share/nvim/whatthe.db`). No server, no account, no
   telemetry, no "AI" bill.
