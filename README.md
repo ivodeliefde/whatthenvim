@@ -1,15 +1,42 @@
-# whatthe.nvim
+# What the?! nvim
 
-Neovim plugin: ask a natural-language question, get matching nvim commands to memorize/type (nothing is executed).
+**Neovim plugin for the moment you think "what the… how do I even do this?"**
 
-## How it works
+Ask in plain English, get the matching commands back in a quiet sidebar, then
+type them yourself like a grown-up. Nothing is executed. Nothing is judged.
 
-- `lua/whatthe/` asks via `vim.ui.input` and shows results in a small reusable
-  right-hand sidebar (code window keeps focus; `q`/`Esc` in the sidebar closes it; on the dashboard the sidebar takes focus, since `q` there would quit nvim).
-  Default keymap: `<leader>?`, command: `:WhatThe`.
-- `backend/` is a small Rust CLI that stores/searches Q&A entries in a local SQLite DB (`~/.local/share/nvim/whatthe.db`).
-- On first run the backend reads Neovim's user manual (`doc/usr_*.txt` from your nvim runtime, e.g. `:help usr_03.txt`) and indexes sections into SQLite for querying.
-- The plugin passes the current UI context (`buffer`, `dashboard`, `explorer`, `help`, `terminal`, `prompt`, `quickfix`) to the backend. For "close/quit this" questions the backend prepends a context-specific hint: `q` on the dashboard/explorer, `:q` in help, `<C-\><C-n>` + `:q` in a terminal, `<Esc>` in a picker, `:wq`/`:q`/`:bd` in a normal buffer. Explicit targets ("close the window", "quit vim") skip the hint.
+```
+whatthe: how do I quit this thing?
+
+Close the buffer
+  Save and quit with :wq, quit with :q, or close just this buffer with :bd.
+  :wq  :q  :bd
+```
+
+## How it works (roughly)
+
+- `lua/whatthe/` asks via `vim.ui.input` and shows answers in a small reusable
+  right-hand sidebar. Your code window keeps focus, so you can read the hint and
+  apply it without losing your place. `q`/`Esc` in the sidebar closes it. On the
+  dashboard the sidebar takes focus instead, because `q` there would quit nvim —
+  we've all learned that the hard way.
+  Default keymap: `<leader>?`, command: `:WhatThe`. Both are configurable.
+- `backend/` is a tiny Rust CLI that stores and searches Q&A entries in a local
+  SQLite DB (`~/.local/share/nvim/whatthe.db`). No server, no account, no
+  telemetry, no "AI" bill.
+- On first run it reads Neovim's own user manual (`doc/usr_*.txt` from your
+  runtime, e.g. `:help usr_03.txt`) and indexes the sections into SQLite. So the
+  answers come from the docs you already have installed, not from a hallucinating
+  oracle.
+- Search is FTS5 (real SQLite full-text search) plus fuzzy matching and a
+  hand-written synonym map, because "splitt window" and "split window" mean the
+  same thing and you shouldn't be punished for a typo.
+- The plugin tells the backend where you are (`buffer`, `dashboard`, `explorer`,
+  `help`, `terminal`, `prompt`, `quickfix`). For "close/quit this" questions it
+  prepends a context-specific hint: `q` on the dashboard/explorer, `:q` in help,
+  `<C-\><C-n>` + `:q` in a terminal, `<Esc>` in a picker, `:wq`/`:q`/`:bd` in a
+  normal buffer. Explicit targets ("close the window", "quit vim") skip the hint
+  and get the real answer.
 
 ## Install (lazy.nvim, builds the backend for you)
 
@@ -23,14 +50,15 @@ Neovim plugin: ask a natural-language question, get matching nvim commands to me
 }
 ```
 
-Needs a Rust toolchain (1.85+) once, to compile the backend.
+Needs a Rust toolchain (1.85+) once, to compile the backend. After that, the
+plugin is just Lua and SQLite having a quiet conversation.
 
 ### No Rust? Use a release binary
 
 Grab `whatthe-linux-x86_64.tar.gz` / `whatthe-macos-*.tar.gz` from the
 [latest release](https://github.com/ivodeliefde/whatthenvim/releases), extract
 `whatthe` somewhere on your `PATH` (e.g. `~/.local/bin`), and drop the `build`
-line from the spec. Same plugin source, no compilation.
+line from the spec. Same plugin, no compilation, no excuses.
 
 ## Config
 
@@ -44,8 +72,16 @@ require("whatthe").setup({
 })
 ```
 
-In the prompt: type a question, press Enter. `q`/`Esc` closes.
+In the prompt: type a question, press Enter. `q`/`Esc` closes the sidebar.
+
+## What it is not
+
+- Not a command runner. It suggests; you decide.
+- Not a chat bot. It won't write your whole config while you watch.
+- Not a replacement for `:help`. Think of it as `:help` with a search bar and a
+  friendly face.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Go wild, but maybe don't blame us for `:wq` on a
+read-only file.
