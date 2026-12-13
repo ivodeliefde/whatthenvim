@@ -182,6 +182,9 @@ local function close_prompt()
   local win = prompt.win
   prompt.win = nil
   if win and vim.api.nvim_win_is_valid(win) then pcall(vim.api.nvim_win_close, win, true) end
+  -- closing a float while typing leaves insert mode on in the code window, which
+  -- would swallow the next keymap press
+  pcall(vim.cmd, "stopinsert")
 end
 
 local function ask(cb)
