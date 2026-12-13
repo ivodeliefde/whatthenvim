@@ -480,7 +480,7 @@ fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<
         }
     }
     
-    fts_hits.sort_by(|a, b| b.score.cmp(&a.score));
+    fts_hits.sort_by_key(|h| std::cmp::Reverse(h.score));
     fts_hits.truncate(limit);
     Ok(fts_hits)
 }
