@@ -4,7 +4,9 @@ Neovim plugin: ask a natural-language question, get matching nvim commands to me
 
 ## How it works
 
-- `lua/whatthe/` opens a floating prompt + results window (default keymap: `<leader>?`, command: `:WhatThe`).
+- `lua/whatthe/` asks via `vim.ui.input` and shows results in a small reusable
+  right-hand sidebar (code window keeps focus; `q`/`Esc` in the sidebar closes it).
+  Default keymap: `<leader>?`, command: `:WhatThe`.
 - `backend/` is a small Rust CLI that stores/searches Q&A entries in a local SQLite DB (`~/.local/share/nvim/whatthe.db`).
 - On first run the backend reads Neovim's user manual (`doc/usr_*.txt` from your nvim runtime, e.g. `:help usr_03.txt`) and indexes sections into SQLite for querying.
 

@@ -103,109 +103,82 @@ local function render_results(buf, results, query)
   end
 end
 
-function M.open()
-  -- results buffer/window
-  local rbuf = vim.api.nvim_create_buf(false, true)
-  vim.bo[rbuf].buftype = "nofile"
-  vim.bo[rbuf].bufhidden = "wipe"
-  vim.bo[rbuf].swapfile = false
-  vim.bo[rbuf].filetype = "whatthe"
-  vim.bo[rbuf].modifiable = false
+-- Results live in one reusable right-hand sidebar: code stays visible and focused.
+local state = { win = nil, buf = nil }
 
-  local width = math.floor(vim.o.columns * 0.6)
-  local height = math.floor(vim.o.lines * 0.5)
-  if width < 50 then width = math.min(50, vim.o.columns - 4) end
-  if height < 10 then height = math.min(10, vim.o.lines - 4) end
-  local row = math.floor((vim.o.lines - height) / 2) - 2
-  local col = math.floor((vim.o.columns - width) / 2)
-  if row < 0 then row = 0 end
-  if col < 0 then col = 0 end
+local function close_sidebar()
+  local win = state.win
+  state.win, state.buf = nil, nil
+  if win and vim.api.nvim_win_is_valid(win) then pcall(vim.api.nvim_win_close, win, true) end
+end
 
-  local rwin = vim.api.nvim_open_win(rbuf, false, {
-    relative = "editor",
-    width = width,
-    height = height,
-    row = row,
-    col = col,
-    style = "minimal",
-    border = "rounded",
-    title = " whatthe.nvim ",
-    title_pos = "center",
-  })
-  vim.wo[rwin].wrap = true
-  vim.wo[rwin].cursorline = true
+local function sidebar_title(query)
+  local label = query and (query:gsub("%%", "%%%%")) or "?"
+  if #label > 30 then label = label:sub(1, 30) .. "…" end
+  return string.format(" whatthe · %s · q close ", label)
+end
 
-  -- prompt buffer/window (1 line, below-ish top? we'll put it above results)
-  local pbuf = vim.api.nvim_create_buf(false, true)
-  vim.bo[pbuf].buftype = "prompt"
-  vim.bo[pbuf].bufhidden = "wipe"
-  vim.bo[pbuf].swapfile = false
+local function sidebar_reusable()
+  return state.win
+    and vim.api.nvim_win_is_valid(state.win)
+    and state.buf
+    and vim.api.nvim_buf_is_valid(state.buf)
+end
 
-  local pwin = vim.api.nvim_open_win(pbuf, true, {
-    relative = "editor",
-    width = width,
-    height = 1,
-    row = row + height + 1,
-    col = col,
-    style = "minimal",
-    border = "rounded",
-    title = " Ask (Enter to search, q/Esc to close) ",
-    title_pos = "center",
-  })
-
-  local function close()
-    if vim.api.nvim_win_is_valid(pwin) then vim.api.nvim_win_close(pwin, true) end
-    if vim.api.nvim_win_is_valid(rwin) then vim.api.nvim_win_close(rwin, true) end
+local function ensure_sidebar(query)
+  if sidebar_reusable() then
+    vim.wo[state.win].winbar = sidebar_title(query)
+    return state.win, state.buf
   end
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "whatthe"
+  vim.bo[buf].modifiable = false
 
-  -- initial message
-  vim.bo[rbuf].modifiable = true
-  vim.api.nvim_buf_set_lines(rbuf, 0, -1, false, {
-    "  Type a question below and press Enter.",
-    "  Examples: \"how do I quit\", \"search and replace\", \"split window\"",
-    "",
-    "  Results show commands to type/memorize (nothing is executed).",
-  })
-  vim.bo[rbuf].modifiable = false
-
-  vim.fn.prompt_setprompt(pbuf, "> ")
-  vim.fn.prompt_setcallback(pbuf, function(text)
-    local q = vim.trim(text or "")
-    if q == "" then return end
-    vim.bo[rbuf].modifiable = true
-    vim.api.nvim_buf_set_lines(rbuf, 0, -1, false, { "  Searching..." })
-    vim.bo[rbuf].modifiable = false
-    run_query(q, function(results, err)
-      if not vim.api.nvim_buf_is_valid(rbuf) then return end
-      if err then
-        vim.bo[rbuf].modifiable = true
-        vim.api.nvim_buf_set_lines(rbuf, 0, -1, false, { "  Error: " .. err })
-        vim.bo[rbuf].modifiable = false
-        return
-      end
-      render_results(rbuf, results, q)
-    end)
-  end)
-
-  -- close keymaps
-  for _, buf in ipairs({ pbuf, rbuf }) do
-    vim.keymap.set("n", "q", close, { buffer = buf, nowait = true, silent = true })
-    vim.keymap.set("n", "<Esc>", close, { buffer = buf, nowait = true, silent = true })
-  end
-  vim.keymap.set("i", "<C-c>", close, { buffer = pbuf, nowait = true, silent = true })
-
-  -- when prompt window closes, close results too
+  local width = math.max(30, math.min(48, math.floor(vim.o.columns * 0.28)))
+  -- enter=false: focus stays in the code window
+  local win = vim.api.nvim_open_win(buf, false, { split = "right", win = 0, width = width })
+  vim.wo[win].winfixwidth = true
+  vim.wo[win].wrap = true
+  vim.wo[win].number = false
+  vim.wo[win].relativenumber = false
+  vim.wo[win].signcolumn = "no"
+  vim.wo[win].foldcolumn = "0"
+  vim.wo[win].winbar = sidebar_title(query)
+  vim.keymap.set("n", "q", close_sidebar, { buffer = buf, nowait = true, silent = true })
+  vim.keymap.set("n", "<Esc>", close_sidebar, { buffer = buf, nowait = true, silent = true })
+  state.win, state.buf = win, buf
   vim.api.nvim_create_autocmd("WinClosed", {
-    buffer = pbuf,
-    once = true,
-    callback = function()
-      vim.schedule(function()
-        if vim.api.nvim_win_is_valid(rwin) then pcall(vim.api.nvim_win_close, rwin, true) end
-      end)
+    callback = function(args)
+      if state.win and tonumber(args.match) == state.win then state.win, state.buf = nil, nil end
     end,
   })
+  return win, buf
+end
 
-  vim.cmd("startinsert")
+local function set_lines(buf, lines)
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+end
+
+function M.open()
+  vim.ui.input({ prompt = "whatthe: " }, function(input)
+    local q = vim.trim(input or "")
+    if q == "" then return end
+    local _, buf = ensure_sidebar(q)
+    set_lines(buf, { "  Searching..." })
+    run_query(q, function(results, err)
+      if not vim.api.nvim_buf_is_valid(buf) then return end
+      if err then
+        set_lines(buf, { "  Error: " .. err })
+        return
+      end
+      render_results(buf, results, q)
+    end)
+  end)
 end
 
 function M.setup(opts)
