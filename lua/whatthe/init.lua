@@ -29,7 +29,23 @@ local function find_bin()
   return candidates[2] -- default to debug path for a clear error message
 end
 
-local function run_query(query, cb)
+local function current_context()
+  local bt = vim.bo.buftype
+  if bt == "terminal" then return "terminal" end
+  if bt == "prompt" then return "prompt" end
+  if bt == "quickfix" then return "quickfix" end
+  local ft = vim.bo.filetype
+  if ft == "help" then return "help" end
+  if ft == "lazy" or ft == "snacks_dashboard" or ft == "dashboard" or ft == "alpha" or ft == "starter" or ft == "ministarter" then
+    return "dashboard"
+  end
+  if ft == "NvimTree" or ft == "neo-tree" or ft == "oil" or ft == "netrw" or ft == "minifiles" or ft == "fern" then
+    return "explorer"
+  end
+  return "buffer"
+end
+
+local function run_query(query, context, cb)
   local bin = find_bin()
   if vim.fn.executable(bin) ~= 1 then
     cb(nil, "whatthe binary not found. Build it: cd " .. plugin_root() .. "/backend && cargo build --release")
@@ -49,6 +65,8 @@ local function run_query(query, cb)
     table.insert(cmd, "--docdir")
     table.insert(cmd, docdir)
   end
+  table.insert(cmd, "--context")
+  table.insert(cmd, context)
   table.insert(cmd, query)
   vim.system(cmd, { text = true }, function(obj)
     vim.schedule(function()
@@ -112,10 +130,8 @@ local function close_sidebar()
   if win and vim.api.nvim_win_is_valid(win) then pcall(vim.api.nvim_win_close, win, true) end
 end
 
-local function sidebar_title(query)
-  local label = query and (query:gsub("%%", "%%%%")) or "?"
-  if #label > 30 then label = label:sub(1, 30) .. "…" end
-  return string.format(" whatthe · %s · q close ", label)
+local function sidebar_title(context)
+  return string.format(" whatthe · %s · q close ", context or "buffer")
 end
 
 local function sidebar_reusable()
@@ -125,9 +141,9 @@ local function sidebar_reusable()
     and vim.api.nvim_buf_is_valid(state.buf)
 end
 
-local function ensure_sidebar(query)
+local function ensure_sidebar(context)
   if sidebar_reusable() then
-    vim.wo[state.win].winbar = sidebar_title(query)
+    vim.wo[state.win].winbar = sidebar_title(context)
     return state.win, state.buf
   end
   local buf = vim.api.nvim_create_buf(false, true)
@@ -146,7 +162,7 @@ local function ensure_sidebar(query)
   vim.wo[win].relativenumber = false
   vim.wo[win].signcolumn = "no"
   vim.wo[win].foldcolumn = "0"
-  vim.wo[win].winbar = sidebar_title(query)
+  vim.wo[win].winbar = sidebar_title(context)
   vim.keymap.set("n", "q", close_sidebar, { buffer = buf, nowait = true, silent = true })
   vim.keymap.set("n", "<Esc>", close_sidebar, { buffer = buf, nowait = true, silent = true })
   state.win, state.buf = win, buf
@@ -168,9 +184,10 @@ function M.open()
   vim.ui.input({ prompt = "whatthe: " }, function(input)
     local q = vim.trim(input or "")
     if q == "" then return end
-    local _, buf = ensure_sidebar(q)
+    local ctx = current_context()
+    local _, buf = ensure_sidebar(ctx)
     set_lines(buf, { "  Searching..." })
-    run_query(q, function(results, err)
+    run_query(q, ctx, function(results, err)
       if not vim.api.nvim_buf_is_valid(buf) then return end
       if err then
         set_lines(buf, { "  Error: " .. err })

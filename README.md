@@ -9,6 +9,7 @@ Neovim plugin: ask a natural-language question, get matching nvim commands to me
   Default keymap: `<leader>?`, command: `:WhatThe`.
 - `backend/` is a small Rust CLI that stores/searches Q&A entries in a local SQLite DB (`~/.local/share/nvim/whatthe.db`).
 - On first run the backend reads Neovim's user manual (`doc/usr_*.txt` from your nvim runtime, e.g. `:help usr_03.txt`) and indexes sections into SQLite for querying.
+- The plugin passes the current UI context (`buffer`, `dashboard`, `explorer`, `help`, `terminal`, `prompt`, `quickfix`) to the backend. For "close/quit this" questions the backend prepends a context-specific hint: `q` on the dashboard/explorer, `:q` in help, `<C-\><C-n>` + `:q` in a terminal, `<Esc>` in a picker, `:wq`/`:q`/`:bd` in a normal buffer. Explicit targets ("close the window", "quit vim") skip the hint.
 
 ## Build
 

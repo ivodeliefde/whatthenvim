@@ -437,6 +437,35 @@ fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<
     search_scan(conn, query, limit)
 }
 
+// Small rules-based answers for "close/quit this" in the UI the user is currently in.
+// The manual DB has no dashboard/explorer/terminal sections, so search can't cover these.
+fn context_hint(context: &str, query: &str) -> Option<Hit> {
+    let expanded = expand_tokens(&tokenize(query));
+    let closing = expanded.iter().any(|t| matches!(t.as_str(), "quit" | "exit" | "close" | "leave" | "bye" | "wq"));
+    if !closing { return None; }
+    // don't override an explicit target, e.g. "close the window" or "quit vim"
+    if expanded.iter().any(|t| matches!(t.as_str(), "window" | "split" | "tab" | "file" | "panel" | "terminal" | "other" | "vim" | "neovim" | "editor" | "all")) {
+        return None;
+    }
+    let (question, answer, commands): (&str, &str, Vec<&str>) = match context {
+        "dashboard" => ("Close the dashboard", "You're on the dashboard: press q to close it.", vec!["q"]),
+        "explorer" => ("Close the file explorer", "You're in the explorer: press q to close it.", vec!["q"]),
+        "help" => ("Close help", "Close the help window with :q.", vec![":q"]),
+        "terminal" => ("Close the terminal", "Leave terminal mode with <C-\\><C-n>, then close with :q.", vec!["<C-\\><C-n>", ":q"]),
+        "prompt" => ("Close the picker", "Cancel this picker/prompt with <Esc>.", vec!["<Esc>"]),
+        "quickfix" => ("Close the quickfix list", "Close the quickfix window with :cclose.", vec![":cclose"]),
+        "buffer" => ("Close the buffer", "Save and quit with :wq, quit with :q, or close just this buffer with :bd.", vec![":wq", ":q", ":bd"]),
+        _ => return None,
+    };
+    Some(Hit {
+        question: question.to_string(),
+        answer: answer.to_string(),
+        commands: commands.iter().map(|s| s.to_string()).collect(),
+        score: 1000,
+        source: "context".to_string(),
+    })
+}
+
 fn search_fts(conn: &Connection, query: &str, limit: usize) -> Option<Vec<Hit>> {
     let q = fts_query(query)?;
     let mut stmt = conn.prepare(
@@ -527,12 +556,13 @@ fn search_scan(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    // Usage: whatthe [--db PATH] [--docdir PATH] [--limit N] <query...>
+    // Usage: whatthe [--db PATH] [--docdir PATH] [--limit N] [--context NAME] <query...>
     //        whatthe --list   (dump all, for debugging)
     let mut db = db_path();
     let mut limit: usize = 8;
     let mut list = false;
     let mut docdir: Option<String> = None;
+    let mut context = String::from("general");
     let mut qparts: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -540,9 +570,10 @@ fn main() {
             "--db" => { i += 1; if i < args.len() { db = PathBuf::from(&args[i]); } }
             "--docdir" => { i += 1; if i < args.len() { docdir = Some(args[i].clone()); } }
             "--limit" => { i += 1; if i < args.len() { limit = args[i].parse().unwrap_or(8); } }
+            "--context" => { i += 1; if i < args.len() { context = args[i].clone(); } }
             "--list" => { list = true; }
             "--help" | "-h" => {
-                print!("{}", serde_json::json!({"ok":true,"usage":"whatthe [--db PATH] [--docdir PATH] [--limit N] <question>"}));
+                print!("{}", serde_json::json!({"ok":true,"usage":"whatthe [--db PATH] [--docdir PATH] [--limit N] [--context NAME] <question>"}));
                 return;
             }
             s => qparts.push(s.to_string()),
@@ -564,7 +595,7 @@ fn main() {
         print!("{{\"ok\":false,\"error\":\"empty query\"}}");
         return;
     }
-    let hits = if list {
+    let mut hits = if list {
         // return all
         match search_all(&conn) {
             Ok(h) => h,
@@ -576,6 +607,12 @@ fn main() {
             Err(e) => { print!("{{\"ok\":false,\"error\":{}}}", json_str(&e.to_string())); return; }
         }
     };
+    if !list {
+        if let Some(hint) = context_hint(&context, &query) {
+            hits.truncate(limit.saturating_sub(1));
+            hits.insert(0, hint);
+        }
+    }
     let out = serde_json::json!({"ok": true, "query": query, "results": hits});
     print!("{}", out);
 }
