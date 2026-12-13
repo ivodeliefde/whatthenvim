@@ -11,20 +11,26 @@ Neovim plugin: ask a natural-language question, get matching nvim commands to me
 - On first run the backend reads Neovim's user manual (`doc/usr_*.txt` from your nvim runtime, e.g. `:help usr_03.txt`) and indexes sections into SQLite for querying.
 - The plugin passes the current UI context (`buffer`, `dashboard`, `explorer`, `help`, `terminal`, `prompt`, `quickfix`) to the backend. For "close/quit this" questions the backend prepends a context-specific hint: `q` on the dashboard/explorer, `:q` in help, `<C-\><C-n>` + `:q` in a terminal, `<Esc>` in a picker, `:wq`/`:q`/`:bd` in a normal buffer. Explicit targets ("close the window", "quit vim") skip the hint.
 
-## Build
-
-```sh
-cd backend
-cargo build --release
-```
-
-The plugin looks for `backend/target/release/whatthe` (or `debug/whatthe`) inside the plugin directory.
-
-## Use (lazy.nvim)
+## Install (lazy.nvim, builds the backend for you)
 
 ```lua
-{ dir = "/path/to/whatthe.nvim" } -- or your git url
+{
+  "ivodeliefde/whatthenvim",
+  build = "cargo build --release --locked --manifest-path backend/Cargo.toml",
+  config = function()
+    require("whatthe").setup({ keymap = "<leader>wt" })
+  end,
+}
 ```
+
+Needs a Rust toolchain (1.85+) once, to compile the backend.
+
+### No Rust? Use a release binary
+
+Grab `whatthe-linux-x86_64.tar.gz` / `whatthe-macos-*.tar.gz` from the
+[latest release](https://github.com/ivodeliefde/whatthenvim/releases), extract
+`whatthe` somewhere on your `PATH` (e.g. `~/.local/bin`), and drop the `build`
+line from the spec. Same plugin source, no compilation.
 
 ## Config
 
@@ -39,3 +45,7 @@ require("whatthe").setup({
 ```
 
 In the prompt: type a question, press Enter. `q`/`Esc` closes.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
