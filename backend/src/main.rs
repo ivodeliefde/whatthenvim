@@ -113,7 +113,7 @@ fn seed_from_docs(conn: &Connection, docdir: Option<&str>) -> usize {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("usr_") && n.ends_with("txt"))
+                .map(is_manual_file)
                 .unwrap_or(false)
         })
         .collect();
@@ -126,7 +126,11 @@ fn seed_from_docs(conn: &Connection, docdir: Option<&str>) -> usize {
     for f in files {
         let text = match std::fs::read_to_string(&f) { Ok(t) => t, Err(_) => continue };
         let fname = f.file_name().and_then(|n| n.to_str()).unwrap_or("usr");
-        let (title, sections) = parse_usr_manual(&text, fname);
+        let (title, sections) = if fname.starts_with("usr_") {
+            parse_usr_manual(&text, fname)
+        } else {
+            (String::new(), parse_reference(&text))
+        };
         for sec in sections {
             let question = if title.is_empty() { sec.heading.clone() } else { format!("{} - {}", title, sec.heading) };
             let commands = extract_commands(&sec.body);
@@ -142,6 +146,47 @@ fn seed_from_docs(conn: &Connection, docdir: Option<&str>) -> usize {
 }
 
 struct Section { heading: String, body: String, tag: String }
+
+const REFERENCE_FILES: [&str; 5] = ["change.txt", "motion.txt", "options.txt", "index.txt", "quickref.txt"];
+
+fn is_manual_file(name: &str) -> bool {
+    (name.starts_with("usr_") && name.ends_with("txt")) || REFERENCE_FILES.contains(&name)
+}
+
+fn parse_reference(text: &str) -> Vec<Section> {
+    // reference entries: "Heading text<tab>*tag* *alias*", body follows until the next entry or "====" rule
+    let mut sections: Vec<Section> = Vec::new();
+    let mut open = false;
+    for line in text.lines() {
+        if line.starts_with("====") {
+            open = false;
+        } else if let Some((heading, tag)) = reference_heading(line) {
+            sections.push(Section { heading, body: String::new(), tag });
+            open = true;
+        } else if let Some(sec) = sections.last_mut().filter(|_| open) {
+            let t = line.trim();
+            if !t.is_empty() {
+                sec.body.push_str(t);
+                sec.body.push('\n');
+            }
+        }
+    }
+    sections
+}
+
+fn reference_heading(line: &str) -> Option<(String, String)> {
+    let t = line.trim_end();
+    for (i, c) in t.char_indices() {
+        if c != '*' || !t[..i].ends_with([' ', '\t']) { continue; }
+        let words: Vec<&str> = t[i..].split_whitespace().collect();
+        if words.iter().all(|w| w.len() > 2 && w.starts_with('*') && w.ends_with('*')) {
+            let heading = t[..i].split_whitespace().collect::<Vec<_>>().join(" ");
+            if heading.is_empty() { return None; }
+            return Some((heading, words[0].trim_matches('*').to_string()));
+        }
+    }
+    None
+}
 
 fn parse_usr_manual(text: &str, fname: &str) -> (String, Vec<Section>) {
     let lines: Vec<&str> = text.lines().collect();
@@ -721,5 +766,17 @@ mod tests {
     fn truncate_respects_char_boundaries() {
         assert_eq!(truncate("héllo", 2), "h...");
         assert_eq!(truncate("short", 10), "short");
+    }
+
+    #[test]
+    fn reference_entries_split_on_tags_and_rules() {
+        let (heading, tag) = reference_heading("Cursor motions\t\t\t\t\t*cursor-motions* *navigation*").unwrap();
+        assert_eq!((heading.as_str(), tag.as_str()), ("Cursor motions", "cursor-motions"));
+        assert!(reference_heading("Use *foo* here").is_none());
+        assert!(reference_heading("\t\t*operator-doubled*").is_none());
+
+        let sections = parse_reference("====\nx\t*x* *dl*\n  delete char\n\n====\nintro text\n");
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].body, "delete char\n");
     }
 }

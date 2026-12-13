@@ -26,9 +26,11 @@ Close the buffer
   SQLite DB (`~/.local/share/nvim/whatthe.db`). No server, no account, no
   telemetry, no "AI" bill.
 - On first run it reads Neovim's own user manual (`doc/usr_*.txt` from your
-  runtime, e.g. `:help usr_03.txt`) and indexes the sections into SQLite. So the
-  answers come from the docs you already have installed, not from a hallucinating
-  oracle.
+  runtime, e.g. `:help usr_03.txt`) plus a few reference files (`change.txt`,
+  `motion.txt`, `options.txt`, `index.txt`, `quickref.txt`) and indexes the
+  sections into SQLite. So the answers come from the docs you already have
+  installed, not from a hallucinating oracle. The index is built once; delete
+  `~/.local/share/nvim/whatthe.db` to rebuild it after a Neovim upgrade.
 - Search is FTS5 (real SQLite full-text search) plus fuzzy matching and a
   hand-written synonym map, because "splitt window" and "split window" mean the
   same thing and you shouldn't be punished for a typo.
