@@ -75,20 +75,22 @@ fn find_docdir(explicit: Option<&str>) -> Option<PathBuf> {
         let p = PathBuf::from(d);
         if p.is_dir() { return Some(p); }
     }
-    // common locations relative to nvim binary
+    // ask the user's nvim where its runtime docs live
     if let Ok(out) = std::process::Command::new("nvim")
-        .args(["--clean", "--headless", "+lua local f=io.open('/tmp/opencode/whatthe_rt.txt','w'); local r=vim.api.nvim_get_runtime_file('doc/usr_01.txt',false)[1] or ''; f:write(r); f:close(); vim.cmd('qa')"])
+        .args([
+            "--clean",
+            "--headless",
+            "+lua print(vim.api.nvim_get_runtime_file('doc/usr_01.txt', false)[1] or '')",
+            "+qa",
+        ])
         .output()
     {
-        let _ = out;
-        if let Ok(p) = std::fs::read_to_string("/tmp/opencode/whatthe_rt.txt") {
-            let p = p.trim().to_string();
-            if !p.is_empty()
-                && let Some(parent) = PathBuf::from(&p).parent()
-                && parent.is_dir()
-            {
-                return Some(parent.to_path_buf());
-            }
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty()
+            && let Some(parent) = PathBuf::from(&p).parent()
+            && parent.is_dir()
+        {
+            return Some(parent.to_path_buf());
         }
     }
     // static common paths
