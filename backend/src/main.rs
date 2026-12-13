@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::env;
 use std::path::PathBuf;
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug, PartialEq)]
 struct Hit {
     question: String,
     answer: String,
@@ -83,10 +83,11 @@ fn find_docdir(explicit: Option<&str>) -> Option<PathBuf> {
         let _ = out;
         if let Ok(p) = std::fs::read_to_string("/tmp/opencode/whatthe_rt.txt") {
             let p = p.trim().to_string();
-            if !p.is_empty() {
-                if let Some(parent) = PathBuf::from(&p).parent() {
-                    if parent.is_dir() { return Some(parent.to_path_buf()); }
-                }
+            if !p.is_empty()
+                && let Some(parent) = PathBuf::from(&p).parent()
+                && parent.is_dir()
+            {
+                return Some(parent.to_path_buf());
             }
         }
     }
@@ -250,13 +251,13 @@ fn extract_commands(body: &str) -> Vec<String> {
     let bytes = body.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'"' {
-            if let Some(end) = body[i+1..].find('"') {
-                let token = &body[i+1..i+1+end];
-                if looks_like_command(token) { push(token.to_string()); }
-                i = i + 1 + end + 1;
-                continue;
-            }
+        if bytes[i] == b'"'
+            && let Some(end) = body[i + 1..].find('"')
+        {
+            let token = &body[i + 1..i + 1 + end];
+            if looks_like_command(token) { push(token.to_string()); }
+            i = i + 1 + end + 1;
+            continue;
         }
         i += 1;
     }
@@ -431,8 +432,10 @@ fn fuzzy_match(tok: &str, hay: &str) -> bool {
 
 fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
     // Prefer FTS5 (bm25 ranking, synonym-expanded) then fall back to fuzzy scan.
-    if let Some(hits) = search_fts(conn, query, limit) {
-        if !hits.is_empty() { return Ok(hits); }
+    if let Some(hits) = search_fts(conn, query, limit)
+        && !hits.is_empty()
+    {
+        return Ok(hits);
     }
     search_scan(conn, query, limit)
 }
@@ -607,11 +610,11 @@ fn main() {
             Err(e) => { print!("{{\"ok\":false,\"error\":{}}}", json_str(&e.to_string())); return; }
         }
     };
-    if !list {
-        if let Some(hint) = context_hint(&context, &query) {
-            hits.truncate(limit.saturating_sub(1));
-            hits.insert(0, hint);
-        }
+    if !list
+        && let Some(hint) = context_hint(&context, &query)
+    {
+        hits.truncate(limit.saturating_sub(1));
+        hits.insert(0, hint);
     }
     let out = serde_json::json!({"ok": true, "query": query, "results": hits});
     print!("{}", out);
@@ -639,4 +642,82 @@ fn search_all(conn: &Connection) -> rusqlite::Result<Vec<Hit>> {
 
 fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"unknown error\"".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_drops_stopwords_and_case() {
+        assert_eq!(tokenize("How do I quit Vim?"), vec!["quit", "vim"]);
+        assert!(tokenize("what is a").is_empty());
+    }
+
+    #[test]
+    fn token_forms_handle_plurals_and_suffixes() {
+        assert!(token_forms("windows").contains(&"window".to_string()));
+        assert!(token_forms("splitting").contains(&"split".to_string()));
+        assert!(token_forms("stopped").contains(&"stop".to_string()));
+    }
+
+    #[test]
+    fn expand_tokens_adds_synonyms() {
+        let expanded = expand_tokens(&["exit".to_string()]);
+        for word in ["exit", "quit", "close", "leave"] {
+            assert!(expanded.contains(&word.to_string()), "missing {word}");
+        }
+    }
+
+    #[test]
+    fn fts_query_builds_prefix_or_terms() {
+        let q = fts_query("quit vim").unwrap();
+        assert!(q.contains("\"quit\"*"));
+        assert!(q.contains("\"vim\"*"));
+        assert!(q.contains(" OR "));
+        assert_eq!(fts_query("how do i"), None);
+    }
+
+    #[test]
+    fn edit_distance_and_fuzzy_match() {
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+        assert_eq!(edit_distance("splitt", "split"), 1);
+        assert!(fuzzy_match("splitt", "split the window"));
+        assert!(!fuzzy_match("abc", "abc")); // too short to fuzz
+    }
+
+    #[test]
+    fn context_hint_only_for_closing_questions() {
+        let hint = context_hint("dashboard", "how do i close it?").unwrap();
+        assert_eq!(hint.commands, vec!["q"]);
+        assert_eq!(context_hint("dashboard", "close the window"), None);
+        assert_eq!(context_hint("dashboard", "save the file"), None);
+        let buffer = context_hint("buffer", "close it").unwrap();
+        assert_eq!(buffer.commands[0], ":wq");
+    }
+
+    #[test]
+    fn section_heading_parsing() {
+        assert_eq!(
+            parse_section_heading("*03.1*\tWord movement"),
+            Some(("03.1".to_string(), "Word movement".to_string()))
+        );
+        assert_eq!(parse_section_heading("*intro*"), None);
+        assert_eq!(parse_section_heading("plain text"), None);
+    }
+
+    #[test]
+    fn commands_are_extracted_and_deduped() {
+        let cmds = extract_commands("\"G\" and \"G\"\n:wq\n:q all\n");
+        assert!(cmds.contains(&"G".to_string()));
+        assert!(cmds.contains(&":wq".to_string()));
+        assert!(cmds.contains(&":q".to_string()));
+        assert_eq!(cmds.iter().filter(|c| c.as_str() == "G").count(), 1);
+    }
+
+    #[test]
+    fn truncate_respects_char_boundaries() {
+        assert_eq!(truncate("héllo", 2), "h...");
+        assert_eq!(truncate("short", 10), "short");
+    }
 }

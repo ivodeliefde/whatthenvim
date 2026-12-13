@@ -92,6 +92,11 @@ One key, one habit.
 - Not a replacement for `:help`. Think of it as `:help` with a search bar and a
   friendly face.
 
+## Releases
+
+CI runs on every push. When the Rust backend changes and all tests pass, a new
+patch release is tagged and built for Linux and macOS automatically.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Go wild, but maybe don't blame us for `:wq` on a
