@@ -49,7 +49,7 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
     };
     let dir = find_docdir(docdir);
     // bump the prefix when the seeded content changes so existing databases reseed
-    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v3 {}", doc_mtime(d))));
+    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v16 {}", doc_mtime(d))));
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
     // Without docs we keep whatever is stored; only reseed when the docs actually changed.
     let docs_changed = cur
@@ -62,7 +62,6 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
         if n == 0 {
             seed_fallback(&tx)?;
         }
-        seed_extras(&tx)?;
         if let Some((d, m)) = cur {
             tx.execute("INSERT OR REPLACE INTO meta VALUES ('docdir', ?1), ('docmtime', ?2)", params![d, m])?;
         }
@@ -167,7 +166,148 @@ fn seed_from_docs(conn: &Connection, dir: &std::path::Path) -> usize {
             }
         }
     }
+    // reference manual: one entry per tagged definition, e.g. "*gcc*" or "*:q* *:quit*"
+    let mut refs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                // the user-facing reference; the rest is Lua/API/plugin/developer docs
+                matches!(n.trim_end_matches(".txt"),
+                    "change" | "cmdline" | "diagnostic" | "diff" | "editing" | "fold" | "insert"
+                    | "lsp" | "map" | "motion" | "options" | "pattern" | "quickfix" | "recover" | "repeat"
+                    | "scroll" | "spell" | "tabpage" | "tagsrch" | "terminal" | "undo" | "various"
+                    | "visual" | "windows")
+            })
+        })
+        .collect();
+    refs.sort();
+    for f in refs {
+        let text = match std::fs::read_to_string(&f) { Ok(t) => t, Err(_) => continue };
+        let fname = f.file_name().and_then(|n| n.to_str()).unwrap_or("ref");
+        for e in parse_reference(&text) {
+            let src = format!("{} {}", fname, e.tags[0]);
+            let tags = format!("{} {}", fname.replace(".txt", ""), e.tags.join(" "));
+            if stmt.execute(params![e.question, e.body, serde_json::to_string(&e.commands).unwrap_or("[]".into()), tags, src]).is_ok() {
+                total += 1;
+            }
+        }
+    }
     total
+}
+
+struct RefEntry { tags: Vec<String>, question: String, body: String, commands: Vec<String> }
+
+// "  Commenting\t\t*commenting*" -> Some(("Commenting", ["commenting"]))
+fn parse_tag_line(line: &str) -> Option<(String, Vec<String>)> {
+    let t = line.trim();
+    if !t.ends_with('*') { return None; }
+    let mut tags = Vec::new();
+    let mut words: Vec<&str> = t.split_whitespace().collect();
+    while let Some(w) = words.last() {
+        if w.len() > 2 && w.starts_with('*') && w.ends_with('*') && !w[1..w.len() - 1].contains('*') {
+            tags.insert(0, w[1..w.len() - 1].to_string());
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    if tags.is_empty() { return None; }
+    Some((words.join(" "), tags))
+}
+
+fn parse_reference(text: &str) -> Vec<RefEntry> {
+    let lines: Vec<&str> = text.lines().collect();
+    let is_rule = |l: &str| { let t = l.trim(); t.len() > 10 && (t.chars().all(|c| c == '=') || t.chars().all(|c| c == '-')) };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let Some((heading, mut tags)) = parse_tag_line(lines[i]) else { i += 1; continue };
+        i += 1;
+        // several tag lines in a row belong to the same definition
+        while let Some((_, more)) = lines.get(i).and_then(|l| parse_tag_line(l)) { tags.extend(more); i += 1; }
+        let start = i;
+        while i < lines.len() && parse_tag_line(lines[i]).is_none() && !is_rule(lines[i]) { i += 1; }
+        // a tagged block can hold more definitions ("{cmd}<Tab>{description}" or "- "grn" is mapped to ...")
+        let mut chunks: Vec<(Option<String>, Vec<&str>)> = vec![(None, Vec::new())];
+        for l in &lines[start..i] {
+            if let Some(cmd) = definition_command(l).filter(|_| !chunks[0].1.is_empty()) {
+                chunks.push((Some(cmd), Vec::new()));
+            }
+            chunks.last_mut().unwrap().1.push(l);
+        }
+        for (n, (cmd, chunk)) in chunks.into_iter().enumerate() {
+            let body = clean_body(&chunk.join("\n"));
+            if body.is_empty() { continue; }
+            // first line is usually "gcc\t\t\tComment or uncomment ..."; the description is the last column
+            let first = body.lines().next().unwrap_or("");
+            let desc = first.split('\t').rfind(|s| !s.trim().is_empty()).unwrap_or(first).trim();
+            let question = if n == 0 && !heading.is_empty() { heading.clone() } else { truncate(desc, 80) };
+            let mut commands: Vec<String> = cmd.into_iter().collect();
+            if n == 0 {
+                if let Some(c) = chunk.first().and_then(|l| definition_command(l)) { commands.push(c); }
+                for t in &tags {
+                    // mode-prefixed tags: v_y, i_<Esc>, c_CTRL-R
+                    let key = match t.split_once('_') {
+                        Some((m, k)) if matches!(m, "v" | "i" | "c" | "o" | "t" | "n") && !k.is_empty() => k,
+                        _ => t.as_str(),
+                    };
+                    // 'spell' -> ":set spell"
+                    let key = match key.strip_prefix('\'').and_then(|k| k.strip_suffix('\'')) {
+                        Some(opt) if !opt.is_empty() => format!(":set {opt}"),
+                        _ => ctrl_keys(key),
+                    };
+                    if (key.starts_with(":set ") || looks_like_command(&key)) && !commands.contains(&key) { commands.push(key); }
+                }
+            }
+            commands.truncate(6);
+            // the sidebar is about what to type; skip prose-only entries
+            if commands.is_empty() { continue; }
+            out.push(RefEntry { tags: tags.clone(), question, body: truncate(&body, 700), commands });
+        }
+    }
+    out
+}
+
+// ":q[uit]!\t\tQuit without writing" -> ":q!", '- "grn" is mapped to ...' -> "grn"
+fn definition_command(line: &str) -> Option<String> {
+    if let Some(rest) = line.strip_prefix("- \"") {
+        let (cmd, tail) = rest.split_once('"')?;
+        return (tail.trim_start().starts_with("is mapped") && looks_like_command(cmd)).then(|| cmd.to_string());
+    }
+    if line.starts_with(char::is_whitespace) || !line.contains('\t') { return None; }
+    // ":wq {file}" is a variant of the entry above, not a task of its own
+    if line.split('\t').next()?.contains('{') { return None; }
+    // "CTRL-W gf" -> "CTRL-Wgf", ":tabe[dit] {file}" -> ":tabe[dit]"
+    let syntax: String = line.split('\t').next()?.split_whitespace()
+        .take_while(|w| !w.starts_with(['{', '[', '+', '|', '"']))
+        .collect();
+    // "2." is a list item; "<" and ">" need a motion
+    if (syntax.len() > 1 && syntax.ends_with('.')) || matches!(syntax.as_str(), "<" | ">") { return None; }
+    let mut cmd = String::new();
+    let mut depth = 0;
+    for c in syntax.chars() {
+        match c { '[' => depth += 1, ']' => depth -= 1, _ if depth == 0 => cmd.push(c), _ => {} }
+    }
+    let cmd = ctrl_keys(&cmd);
+    looks_like_command(&cmd).then_some(cmd)
+}
+
+// "CTRL-R" -> "<C-R>", "CTRL-W_v" -> "<C-W>v", "CTRL-X_CTRL-P" -> "<C-X><C-P>"
+fn ctrl_keys(key: &str) -> String {
+    if !key.contains("CTRL-") { return key.to_string(); }
+    let mut out = String::new();
+    let mut rest = key;
+    while let Some(i) = rest.find("CTRL-") {
+        out.push_str(rest[..i].trim_end_matches('_'));
+        let after = &rest[i + 5..];
+        let Some(c) = after.chars().next() else { out.push_str("CTRL-"); break };
+        out.push_str(&format!("<C-{c}>"));
+        rest = after[c.len_utf8()..].trim_start_matches('_');
+    }
+    out.push_str(rest);
+    out
 }
 
 struct Section { heading: String, body: String, tag: String }
@@ -313,13 +453,18 @@ fn looks_like_command(s: &str) -> bool {
     }
     // Ex commands: ":wq", ":q!", ":%s/a/b/g"
     if let Some(rest) = s.strip_prefix(':') {
-        return rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '%');
+        // ":e[dit][!]" is help notation for ":e"/":edit", which come from the tags
+        return rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '%') && !rest.contains('[');
     }
     // key notation, possibly followed by keys: "<C-r>", "<C-w>v"
     if s.starts_with('<') && s.contains('>') {
         return s.len() > 2;
     }
-    if s.chars().all(|c| c.is_ascii_digit()) || s.starts_with('-') || s.contains("//") {
+    if s.chars().all(|c| c.is_ascii_digit()) || s.starts_with('-') || s.starts_with('+') || s.contains("//") {
+        return false;
+    }
+    // words like "WORD", "LSP"
+    if s.len() >= 3 && s.chars().all(|c| c.is_ascii_uppercase()) {
         return false;
     }
     let first = s.chars().next().unwrap_or(' ');
@@ -354,24 +499,6 @@ fn seed_fallback(conn: &Connection) -> rusqlite::Result<()> {
     ];
     let mut stmt = conn.prepare("INSERT INTO qa(question, answer, commands, tags, source) VALUES (?1, ?2, ?3, ?4, 'fallback')")?;
     for (q, a, c, t) in items { stmt.execute(params![q, a, c.trim(), t])?; }
-    Ok(())
-}
-
-// Common tasks the user manual doesn't cover (LSP, commenting). Source ends in a help tag.
-fn seed_extras(conn: &Connection) -> rusqlite::Result<()> {
-    let lsp = "lsp.txt lsp-defaults";
-    let items: Vec<(&str, &str, &str, &str, &str)> = vec![
-        ("Go to definition", "Jump to where the symbol under the cursor is defined (needs a language server).", r##"["<C-]>", ":lua vim.lsp.buf.definition()"]"##, "jump definition declaration lsp", lsp),
-        ("Rename a symbol", "Rename the symbol under the cursor across the project.", r##"["grn"]"##, "rename symbol variable refactor lsp", lsp),
-        ("Find references", "List all references to the symbol under the cursor.", r##"["grr"]"##, "references usages find lsp", lsp),
-        ("Go to implementation", "Jump to the implementation of the symbol under the cursor.", r##"["gri"]"##, "implementation jump lsp", lsp),
-        ("Code action", "Show code actions (quick fixes) for the cursor position.", r##"["gra"]"##, "code action quickfix fix lsp", lsp),
-        ("Show documentation", "Show hover documentation for the symbol under the cursor.", r##"["K"]"##, "hover documentation docs signature lsp", lsp),
-        ("Show diagnostics", "Show the diagnostic under the cursor, or jump to the next/previous one.", r##"["<C-w>d", "]d", "[d"]"##, "diagnostics errors warnings lsp", lsp),
-        ("Comment lines", "Toggle comment on the current line, or on a selection in Visual mode.", r##"["gcc", "gc"]"##, "comment uncomment toggle", "various.txt commenting"),
-    ];
-    let mut stmt = conn.prepare("INSERT INTO qa(question, answer, commands, tags, source) VALUES (?1, ?2, ?3, ?4, ?5)")?;
-    for (q, a, c, t, s) in items { stmt.execute(params![q, a, c, t, s])?; }
     Ok(())
 }
 
@@ -597,14 +724,15 @@ fn context_hint(context: &str, query: &str) -> Option<Hit> {
 
 fn search_fts(conn: &Connection, query: &str, limit: usize) -> Option<Vec<Hit>> {
     let q = fts_query(query)?;
+    // bm25 picks candidates; rerank() orders them
     let mut stmt = conn.prepare(
         "SELECT qa.question, qa.answer, qa.commands, qa.tags, qa.source, bm25(qa_fts, 5.0, 1.0, 3.0, 2.0, 1.0) AS rank
          FROM qa_fts JOIN qa ON qa.id = qa_fts.rowid
          WHERE qa_fts MATCH ?1
          ORDER BY rank
-         LIMIT ?2"
+         LIMIT 200"
     ).ok()?;
-    let rows = stmt.query_map(params![q, limit as i64], |row| {
+    let rows = stmt.query_map(params![q], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -614,15 +742,58 @@ fn search_fts(conn: &Connection, query: &str, limit: usize) -> Option<Vec<Hit>> 
             row.get::<_, f64>(5).unwrap_or(0.0),
         ))
     }).ok()?;
+    let mut tokens = tokenize(query);
+    // every entry is about vim, so the word only adds noise to ranking
+    let specific: Vec<String> = tokens.iter().filter(|t| !matches!(t.as_str(), "vim" | "nvim" | "neovim")).cloned().collect();
+    if !specific.is_empty() { tokens = specific; }
     let mut hits: Vec<Hit> = Vec::new();
     for row in rows.flatten() {
-        let (question, answer, commands_json, _tags, source, rank) = row;
+        let (question, answer, commands_json, tags, source, rank) = row;
         let commands: Vec<String> = serde_json::from_str(&commands_json).unwrap_or_default();
-        // bm25 returns smaller (more negative) = better; invert for display score
-        let score = (-rank * 100.0) as i64;
+        let score = rerank(&tokens, &question, &tags, &commands, &answer) * 100 - rank as i64;
         hits.push(Hit { question, answer, commands, score, source });
     }
+    hits.sort_by_key(|h| std::cmp::Reverse(h.score));
+    hits.truncate(limit);
     Some(hits)
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).flat_map(token_forms).collect()
+}
+
+// Score one candidate: words the user typed count more than their synonyms, the title, tags and
+// commands count more than the body, and covering every word of the question counts most.
+fn rerank(tokens: &[String], question: &str, tags: &str, commands: &[String], answer: &str) -> i64 {
+    let first_line = answer.lines().next().unwrap_or("");
+    let fields: [(Vec<String>, i64); 5] = [
+        (words(question), 6),
+        (words(tags), 5),
+        (words(&commands.join(" ")), 5),
+        (words(first_line), 3),
+        (words(answer), 1),
+    ];
+    let field_score = |forms: &[String]| -> i64 {
+        fields.iter()
+            .filter(|(ws, _)| ws.iter().any(|w| forms.iter().any(|f| w == f || (f.len() >= 4 && w.starts_with(f.as_str())))))
+            .map(|(_, wt)| *wt)
+            .max()
+            .unwrap_or(0)
+    };
+    let mut score = 0;
+    let mut covered = 0;
+    for t in tokens {
+        let forms = token_forms(t);
+        let direct = field_score(&forms);
+        let syn_forms: Vec<String> = forms.iter().flat_map(|f| synonyms(f).iter().map(|s| s.to_string())).collect();
+        let via_syn = field_score(&syn_forms) / 2;
+        let best = direct.max(via_syn);
+        if best > 0 { covered += 1; }
+        score += best;
+    }
+    let n = tokens.len().max(1) as i64;
+    // all words matched beats many matches of one word
+    score + 12 * covered * covered / n + if commands.is_empty() { 0 } else { 2 }
 }
 
 fn search_scan(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
@@ -826,6 +997,19 @@ mod tests {
         assert_eq!(context_hint("", "copy visual selection").unwrap().commands, vec!["y"]);
         assert_eq!(context_hint("terminal", "scroll up").unwrap().commands, vec!["<C-\\><C-n>"]);
         assert_eq!(context_hint("buffer", "insert a line"), None);
+    }
+
+    #[test]
+    fn reference_entries_get_commands_from_tags_and_definitions() {
+        let text = "\t\t\t\t\t\t\t*:q* *:quit*\n:q[uit]\t\t\tQuit the current window.\n\n:q[uit]!\t\tQuit without writing.\n\n:wq {file}\t\tWrite to {file} and quit.\n\n\t\t\t\t\t\t\t*i_CTRL-X_CTRL-P*\nCTRL-X CTRL-P\t\tComplete backwards.\n\nLSP\t\t\t\t\t\t*lsp-defaults*\n- \"grn\" is mapped to |vim.lsp.buf.rename()|\n\t\t\t\t\t\t\t*'spell'*\n'spell'\t\tboolean\t(default off)\n";
+        let e = parse_reference(text);
+        let cmds: Vec<Vec<String>> = e.iter().map(|e| e.commands.clone()).collect();
+        assert_eq!(cmds[0], vec![":q", ":quit"]);
+        assert_eq!(cmds[1], vec![":q!"]);
+        assert!(!cmds.iter().any(|c| c.contains(&":wq".to_string())));
+        assert!(cmds.contains(&vec!["<C-X><C-P>".to_string()]));
+        assert!(cmds.contains(&vec!["grn".to_string()]));
+        assert!(cmds.iter().any(|c| c.contains(&":set spell".to_string())));
     }
 
     #[test]

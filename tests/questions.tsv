@@ -1,0 +1,35 @@
+how do I quit vim	:q
+exit vim without saving	:q!
+save the file	:w
+go to line 50	G
+go to the end of the file	G
+move to end of line	$
+move to the start of the line	0
+delete a line	dd
+undo	u
+redo	<C-R>
+copy a line	yy
+paste	p
+search for a word	/
+search and replace	:s
+split window vertically	:vsplit
+split window	:split
+switch to the other window	<C-W>w
+open a new tab	:tabnew
+comment a line	gcc
+jump to definition	<C-]>
+rename variable	grn
+find references	grr
+code action	gra
+show documentation	K
+exit insert mode	<Esc>
+select all	ggVG
+indent a line	>>
+record a macro	q
+open a file	:e
+reload the file	:e
+next buffer	:bnext
+fold code	zf
+open all folds	zR
+jump back	<C-O>
+spell check	:set spell
