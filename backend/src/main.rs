@@ -49,7 +49,7 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
     };
     let dir = find_docdir(docdir);
     // bump the prefix when the seeded content changes so existing databases reseed
-    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v93 {}", doc_mtime(d))));
+    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v94 {}", doc_mtime(d))));
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
     // Without docs we keep whatever is stored; only reseed when the docs actually changed.
     let docs_changed = cur
@@ -219,8 +219,16 @@ fn parse_tag_line(line: &str) -> Option<(String, Vec<String>)> {
     Some((words.join(" "), tags))
 }
 
-fn parse_reference(text: &str) -> Vec<RefEntry> {
-    let lines: Vec<&str> = text.lines().collect();
+// "- "grn" is mapped to |vim.lsp.buf.rename()|" -> "lsp rename": the API name is
+// the only human-readable title these bullets carry
+fn mapped_api(line: &str) -> Option<String> {
+    let rest = line.split("is mapped to |").nth(1)?;
+    let api = rest.split(['|', '(']).next()?;
+    let words: Vec<&str> = api.split('.').filter(|w| !matches!(*w, "vim" | "buf")).collect();
+    (api.starts_with("vim.") && words.len() > 1).then(|| words.join(" "))
+}
+
+fn parse_reference(text: &str) -> Vec<RefEntry> {    let lines: Vec<&str> = text.lines().collect();
     let is_rule = |l: &str| { let t = l.trim(); t.len() > 10 && (t.chars().all(|c| c == '=') || t.chars().all(|c| c == '-')) };
     let mut out = Vec::new();
     let mut i = 0;
@@ -234,8 +242,12 @@ fn parse_reference(text: &str) -> Vec<RefEntry> {
         // a tagged block can hold more definitions ("{cmd}<Tab>{description}" or "- "grn" is mapped to ...")
         let mut chunks: Vec<(Option<String>, Vec<&str>)> = vec![(None, Vec::new())];
         for l in &lines[start..i] {
-            if let Some(cmd) = definition_command(l).filter(|_| !chunks[0].1.is_empty()) {
-                chunks.push((Some(cmd), Vec::new()));
+            let started = !chunks[0].1.is_empty();
+            match definition_command(l) {
+                Some(cmd) if started => chunks.push((Some(cmd), Vec::new())),
+                // every bullet is its own task, so its own entry
+                None if started && l.starts_with("- ") => chunks.push((None, Vec::new())),
+                _ => {}
             }
             chunks.last_mut().unwrap().1.push(l);
         }
@@ -252,7 +264,11 @@ fn parse_reference(text: &str) -> Vec<RefEntry> {
                     .unwrap_or(desc);
             }
             // "h" as a title says nothing; the description line does
-            let question = if n == 0 && heading.len() >= desc.len() { heading.clone() } else { truncate(desc, 80) };
+            let question = match mapped_api(chunk[0]) {
+                Some(api) => api,
+                None if n == 0 && heading.len() >= desc.len() => heading.clone(),
+                None => truncate(desc, 80),
+            };
             let mut commands: Vec<String> = cmd.into_iter().collect();
             if n == 0 {
                 if let Some(c) = chunk.first().and_then(|l| definition_command(l)) { commands.push(c); }
@@ -329,8 +345,10 @@ fn parse_table(text: &str) -> Vec<RefEntry> {
 
 // ":q[uit]!\t\tQuit without writing" -> ":q!", '- "grn" is mapped to ...' -> "grn"
 fn definition_command(line: &str) -> Option<String> {
-    if let Some(rest) = line.strip_prefix("- \"") {
-        let (cmd, tail) = rest.split_once('"')?;
+    // bullets that map a key: - "grn" is mapped to |vim.lsp.buf.rename()|
+    let bullet = line.strip_prefix("- \"").and_then(|r| r.split_once('"'))
+        .or_else(|| line.strip_prefix("- |").and_then(|r| r.split_once('|')));
+    if let Some((cmd, tail)) = bullet {
         return (tail.trim_start().starts_with("is mapped") && looks_like_command(cmd)).then(|| cmd.to_string());
     }
     if line.starts_with(char::is_whitespace) || !line.contains('\t') { return None; }
