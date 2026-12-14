@@ -80,6 +80,8 @@ require("whatthe").setup({
 - Press the keymap again to close the sidebar. Use `2<keymap>` to close it and
   ask a new question.
 - The keymap, `<Esc>` or `<C-c>` closes the question bar.
+- Run `:checkhealth whatthe` if no answers show up. It checks the backend
+  binary, the doc directory, the database and the keymap, and runs a test query.
 
 ## Scope
 

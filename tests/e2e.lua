@@ -232,6 +232,16 @@ open_prompt()
 press("<Esc>")
 ok("cancelled question opens nothing", results_win() == nil and #vim.api.nvim_list_wins() == wins_before)
 
+-- :checkhealth whatthe reports a working setup
+vim.cmd("checkhealth whatthe")
+-- newer Neovims fill the report asynchronously
+vim.wait(60000, function() return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false)):find("Keymap") ~= nil end)
+local report = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+ok("checkhealth finds the binary", report:find("Backend binary:", 1, true) ~= nil)
+ok("checkhealth test query answers from the docs", report:find("results from the docs", 1, true) ~= nil)
+ok("checkhealth reports no errors", report:find("ERROR", 1, true) == nil, report:match("ERROR[^\n]*"))
+vim.cmd("bwipeout!")
+
 pcall(vim.cmd, 'stopinsert')
 print("E2E_FAILS=" .. tostring(vim.g._e2e_fail or 0))
 if (vim.g._e2e_fail or 0) > 0 then vim.cmd('cq') else vim.cmd('qall!') end

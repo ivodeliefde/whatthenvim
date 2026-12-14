@@ -45,48 +45,72 @@ local function current_context()
   return "buffer"
 end
 
+local function docdir()
+  local d = M.config.docdir
+  if not d or d == "" then
+    local rt = vim.env["VIMRUNTIME"]
+    if rt and rt ~= "" then d = rt .. "/doc" end
+  end
+  if d and d ~= "" then return d end
+end
+
+local function db_path()
+  if M.config.db and M.config.db ~= "" then return M.config.db end
+  local env = vim.env["WHATTHE_DB"]
+  if env and env ~= "" then return env end
+  return vim.fn.expand("~/.local/share/nvim/whatthe.db")
+end
+
+local function query_cmd(bin, query, context)
+  local cmd = { bin, "--limit", tostring(M.config.limit) }
+  if M.config.db and M.config.db ~= "" then
+    table.insert(cmd, "--db")
+    table.insert(cmd, M.config.db)
+  end
+  local dir = docdir()
+  if dir then
+    table.insert(cmd, "--docdir")
+    table.insert(cmd, dir)
+  end
+  table.insert(cmd, "--context")
+  table.insert(cmd, context)
+  table.insert(cmd, query)
+  return cmd
+end
+
+-- turns a finished vim.system() result into (results, err)
+local function decode_response(obj)
+  if obj.code ~= 0 then
+    return nil, (obj.stderr and obj.stderr ~= "" and obj.stderr) or ("whatthe exited " .. tostring(obj.code))
+  end
+  local ok, decoded = pcall(vim.json.decode, obj.stdout)
+  if not ok or type(decoded) ~= "table" then
+    return nil, "bad response from whatthe: " .. tostring(obj.stdout)
+  end
+  if not decoded.ok then return nil, decoded.error or "unknown error" end
+  return decoded.results or {}, nil
+end
+
 local function run_query(query, context, cb)
   local bin = find_bin()
   if vim.fn.executable(bin) ~= 1 then
     cb(nil, "whatthe binary not found. Build it: cd " .. plugin_root() .. "/backend && cargo build --release")
     return
   end
-  local cmd = { bin, "--limit", tostring(M.config.limit) }
-  if M.config.db and M.config.db ~= "" then
-    table.insert(cmd, "--db")
-    table.insert(cmd, M.config.db)
-  end
-  local docdir = M.config.docdir
-  if (not docdir or docdir == "") then
-    local rt = vim.env["VIMRUNTIME"]
-    if rt and rt ~= "" then docdir = rt .. "/doc" end
-  end
-  if docdir and docdir ~= "" then
-    table.insert(cmd, "--docdir")
-    table.insert(cmd, docdir)
-  end
-  table.insert(cmd, "--context")
-  table.insert(cmd, context)
-  table.insert(cmd, query)
-  vim.system(cmd, { text = true }, function(obj)
-    vim.schedule(function()
-      if obj.code ~= 0 then
-        cb(nil, (obj.stderr ~= "" and obj.stderr) or ("whatthe exited " .. obj.code))
-        return
-      end
-      local ok, decoded = pcall(vim.json.decode, obj.stdout)
-      if not ok or type(decoded) ~= "table" then
-        cb(nil, "bad response from whatthe: " .. tostring(obj.stdout))
-        return
-      end
-      if not decoded.ok then
-        cb(nil, decoded.error or "unknown error")
-        return
-      end
-      cb(decoded.results or {}, nil)
-    end)
+  vim.system(query_cmd(bin, query, context), { text = true }, function(obj)
+    vim.schedule(function() cb(decode_response(obj)) end)
   end)
 end
+
+-- used by :checkhealth whatthe
+M._health = {
+  plugin_root = plugin_root,
+  find_bin = find_bin,
+  docdir = docdir,
+  db_path = db_path,
+  query_cmd = query_cmd,
+  decode_response = decode_response,
+}
 
 local function render_results(buf, results)
   local lines = {}
