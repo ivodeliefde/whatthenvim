@@ -31,37 +31,69 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
             id INTEGER PRIMARY KEY,
             question TEXT NOT NULL,
             answer TEXT NOT NULL,
-            commands TEXT NOT NULL, -- json array of strings
+            commands TEXT NOT NULL,
             tags TEXT NOT NULL DEFAULT '',
             source TEXT NOT NULL DEFAULT ''
         );
-        CREATE INDEX IF NOT EXISTS idx_qa_question ON qa(question);",
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        DROP INDEX IF EXISTS idx_qa_question;"
     )?;
-    // migration for existing dbs without source column
     let _ = conn.execute("ALTER TABLE qa ADD COLUMN source TEXT NOT NULL DEFAULT ''", []);
+
+    let meta = |key: &str| -> String {
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .unwrap_or_default()
+    };
+    let dir = find_docdir(docdir);
+    // bump the prefix when the seeded content changes so existing databases reseed
+    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v93 {}", doc_mtime(d))));
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
-    if count == 0 {
-        let n = seed_from_docs(conn, docdir);
+    // Without docs we keep whatever is stored; only reseed when the docs actually changed.
+    let docs_changed = cur
+        .as_ref()
+        .is_some_and(|(d, m)| *d != meta("docdir") || *m != meta("docmtime"));
+    if count == 0 || docs_changed {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM qa", [])?;
+        let n = dir.as_deref().map_or(0, |d| seed_from_docs(&tx, d));
         if n == 0 {
-            seed_fallback(conn)?;
+            seed_fallback(&tx)?;
         }
+        if let Some((d, m)) = cur {
+            tx.execute("INSERT OR REPLACE INTO meta VALUES ('docdir', ?1), ('docmtime', ?2)", params![d, m])?;
+        }
+        tx.commit()?;
+        ensure_fts(conn, true);
+    } else {
+        ensure_fts(conn, false);
     }
-    ensure_fts(conn);
     Ok(())
 }
 
-fn ensure_fts(conn: &Connection) {
-    // FTS5 index over the qa content for better ranking; kept in sync via rebuild.
+fn doc_mtime(dir: &std::path::Path) -> String {
+    // usr_01.txt is always present and changes whenever nvim's runtime docs are updated
+    std::fs::metadata(dir.join("usr_01.txt"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().to_string())
+        .unwrap_or_default()
+}
+
+fn ensure_fts(conn: &Connection, force: bool) {
+    // FTS5 index over the qa content for better ranking; rebuilt after every reseed.
     let created = conn.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS qa_fts USING fts5(
             question, answer, tags, commands, source, content='qa', content_rowid='id'
         );"
     ).is_ok();
     if !created { return; }
-    // (re)populate when empty/missing
     let n: i64 = conn.query_row("SELECT COUNT(*) FROM qa_fts", [], |r| r.get(0)).unwrap_or(0);
     let total: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0)).unwrap_or(0);
-    if n != total {
+    if force || n != total {
         let _ = conn.execute_batch("INSERT INTO qa_fts(qa_fts) VALUES('rebuild');");
     }
 }
@@ -80,7 +112,7 @@ fn find_docdir(explicit: Option<&str>) -> Option<PathBuf> {
         .args([
             "--clean",
             "--headless",
-            "+lua print(vim.api.nvim_get_runtime_file('doc/usr_01.txt', false)[1] or '')",
+            "+lua io.stdout:write(vim.api.nvim_get_runtime_file('doc/usr_01.txt', false)[1] or '')",
             "+qa",
         ])
         .output()
@@ -101,19 +133,15 @@ fn find_docdir(explicit: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-fn seed_from_docs(conn: &Connection, docdir: Option<&str>) -> usize {
-    let dir = match find_docdir(docdir) {
-        Some(d) => d,
-        None => return 0,
-    };
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+fn seed_from_docs(conn: &Connection, dir: &std::path::Path) -> usize {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(is_manual_file)
+                .map(|n| n.starts_with("usr_") && n.ends_with("txt"))
                 .unwrap_or(false)
         })
         .collect();
@@ -126,13 +154,10 @@ fn seed_from_docs(conn: &Connection, docdir: Option<&str>) -> usize {
     for f in files {
         let text = match std::fs::read_to_string(&f) { Ok(t) => t, Err(_) => continue };
         let fname = f.file_name().and_then(|n| n.to_str()).unwrap_or("usr");
-        let (title, sections) = if fname.starts_with("usr_") {
-            parse_usr_manual(&text, fname)
-        } else {
-            (String::new(), parse_reference(&text))
-        };
+        let (title, sections) = parse_usr_manual(&text, fname);
         for sec in sections {
-            let question = if title.is_empty() { sec.heading.clone() } else { format!("{} - {}", title, sec.heading) };
+            // the chapter title ("Moving around") repeats on every section and only adds noise to search
+            let question = sec.heading.clone();
             let commands = extract_commands(&sec.body);
             let tags = format!("{} {}", fname.replace(".txt",""), title.to_lowercase());
             let ans = truncate(&sec.body, 700);
@@ -142,51 +167,207 @@ fn seed_from_docs(conn: &Connection, docdir: Option<&str>) -> usize {
             }
         }
     }
-    total
-}
-
-struct Section { heading: String, body: String, tag: String }
-
-const REFERENCE_FILES: [&str; 5] = ["change.txt", "motion.txt", "options.txt", "index.txt", "quickref.txt"];
-
-fn is_manual_file(name: &str) -> bool {
-    (name.starts_with("usr_") && name.ends_with("txt")) || REFERENCE_FILES.contains(&name)
-}
-
-fn parse_reference(text: &str) -> Vec<Section> {
-    // reference entries: "Heading text<tab>*tag* *alias*", body follows until the next entry or "====" rule
-    let mut sections: Vec<Section> = Vec::new();
-    let mut open = false;
-    for line in text.lines() {
-        if line.starts_with("====") {
-            open = false;
-        } else if let Some((heading, tag)) = reference_heading(line) {
-            sections.push(Section { heading, body: String::new(), tag });
-            open = true;
-        } else if let Some(sec) = sections.last_mut().filter(|_| open) {
-            let t = line.trim();
-            if !t.is_empty() {
-                sec.body.push_str(t);
-                sec.body.push('\n');
+    // reference manual: one entry per tagged definition, e.g. "*gcc*" or "*:q* *:quit*"
+    let mut refs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                // the user-facing reference; the rest is Lua/API/plugin/developer docs
+                matches!(n.trim_end_matches(".txt"),
+                    "quickref" | "change" | "cmdline" | "diagnostic" | "diff" | "editing" | "fold" | "insert"
+                    | "lsp" | "map" | "motion" | "options" | "pattern" | "quickfix" | "recover" | "repeat"
+                    | "scroll" | "spell" | "tabpage" | "tagsrch" | "terminal" | "undo" | "various"
+                    | "visual" | "windows")
+            })
+        })
+        .collect();
+    refs.sort();
+    for f in refs {
+        let text = match std::fs::read_to_string(&f) { Ok(t) => t, Err(_) => continue };
+        let fname = f.file_name().and_then(|n| n.to_str()).unwrap_or("ref");
+        let entries = if matches!(fname, "index.txt" | "quickref.txt") { parse_table(&text) } else { parse_reference(&text) };
+        for e in entries {
+            let src = format!("{} {}", fname, e.tags[0]);
+            let tags = format!("{} {}", fname.replace(".txt", ""), e.tags.join(" "));
+            if stmt.execute(params![e.question, e.body, serde_json::to_string(&e.commands).unwrap_or("[]".into()), tags, src]).is_ok() {
+                total += 1;
             }
         }
     }
-    sections
+    total
 }
 
-fn reference_heading(line: &str) -> Option<(String, String)> {
-    let t = line.trim_end();
-    for (i, c) in t.char_indices() {
-        if c != '*' || !t[..i].ends_with([' ', '\t']) { continue; }
-        let words: Vec<&str> = t[i..].split_whitespace().collect();
-        if words.iter().all(|w| w.len() > 2 && w.starts_with('*') && w.ends_with('*')) {
-            let heading = t[..i].split_whitespace().collect::<Vec<_>>().join(" ");
-            if heading.is_empty() { return None; }
-            return Some((heading, words[0].trim_matches('*').to_string()));
+struct RefEntry { tags: Vec<String>, question: String, body: String, commands: Vec<String> }
+
+// "  Commenting\t\t*commenting*" -> Some(("Commenting", ["commenting"]))
+fn parse_tag_line(line: &str) -> Option<(String, Vec<String>)> {
+    let t = line.trim();
+    if !t.ends_with('*') { return None; }
+    let mut tags = Vec::new();
+    let mut words: Vec<&str> = t.split_whitespace().collect();
+    while let Some(w) = words.last() {
+        if w.len() > 2 && w.starts_with('*') && w.ends_with('*') && !w[1..w.len() - 1].contains('*') {
+            tags.insert(0, w[1..w.len() - 1].to_string());
+            words.pop();
+        } else {
+            break;
         }
     }
-    None
+    if tags.is_empty() { return None; }
+    Some((words.join(" "), tags))
 }
+
+fn parse_reference(text: &str) -> Vec<RefEntry> {
+    let lines: Vec<&str> = text.lines().collect();
+    let is_rule = |l: &str| { let t = l.trim(); t.len() > 10 && (t.chars().all(|c| c == '=') || t.chars().all(|c| c == '-')) };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let Some((heading, mut tags)) = parse_tag_line(lines[i]) else { i += 1; continue };
+        i += 1;
+        // several tag lines in a row belong to the same definition
+        while let Some((_, more)) = lines.get(i).and_then(|l| parse_tag_line(l)) { tags.extend(more); i += 1; }
+        let start = i;
+        while i < lines.len() && parse_tag_line(lines[i]).is_none() && !is_rule(lines[i]) { i += 1; }
+        // a tagged block can hold more definitions ("{cmd}<Tab>{description}" or "- "grn" is mapped to ...")
+        let mut chunks: Vec<(Option<String>, Vec<&str>)> = vec![(None, Vec::new())];
+        for l in &lines[start..i] {
+            if let Some(cmd) = definition_command(l).filter(|_| !chunks[0].1.is_empty()) {
+                chunks.push((Some(cmd), Vec::new()));
+            }
+            chunks.last_mut().unwrap().1.push(l);
+        }
+        for (n, (cmd, chunk)) in chunks.into_iter().enumerate() {
+            let body = clean_body(&chunk.join("\n"));
+            if body.is_empty() { continue; }
+            // first line is usually "gcc\t\t\tComment or uncomment ..."; the description is the last column
+            let first = body.lines().next().unwrap_or("");
+            let mut desc = first.split('\t').rfind(|s| !s.trim().is_empty()).unwrap_or(first).trim();
+            // option entries start with "(default off)" / "local to window" before the real text
+            if desc.starts_with('(') || desc.starts_with("local to") || desc.starts_with("global") {
+                desc = body.lines().skip(1).map(str::trim)
+                    .find(|l| l.len() > 15 && !l.starts_with('(') && !l.starts_with("local to") && !l.starts_with("global"))
+                    .unwrap_or(desc);
+            }
+            // "h" as a title says nothing; the description line does
+            let question = if n == 0 && heading.len() >= desc.len() { heading.clone() } else { truncate(desc, 80) };
+            let mut commands: Vec<String> = cmd.into_iter().collect();
+            if n == 0 {
+                if let Some(c) = chunk.first().and_then(|l| definition_command(l)) { commands.push(c); }
+                for t in &tags {
+                    if let Some(c) = tag_command(t).filter(|c| !commands.contains(c)) { commands.push(c); }
+                }
+            }
+            commands.truncate(6);
+            // the sidebar is about what to type; skip prose-only entries
+            if commands.is_empty() { continue; }
+            out.push(RefEntry { tags: tags.clone(), question, body: truncate(&body, 700), commands });
+        }
+    }
+    out
+}
+
+// "v_y" -> "y", "i_CTRL-R" -> "<C-R>", "'spell'" -> ":set spell"
+fn tag_command(tag: &str) -> Option<String> {
+    // quickref section tags like "Q_pa"
+    if tag.starts_with("Q_") { return None; }
+    let key = match tag.split_once('_') {
+        Some((m, k)) if matches!(m, "v" | "i" | "c" | "o" | "t" | "n") && !k.is_empty() => k,
+        _ => tag,
+    };
+    let key = match key.strip_prefix('\'').and_then(|k| k.strip_suffix('\'')) {
+        Some(opt) if !opt.is_empty() => return Some(format!(":set {opt}")),
+        _ => ctrl_keys(key),
+    };
+    looks_like_command(&key).then_some(key)
+}
+
+// index.txt / quickref.txt: "|p|\t\t[\"x]p\t\t2  put the text [from register x] after the"
+// plus indented continuation lines; one command per row
+/// ":q[uit]! {arg}" -> ":q!"
+fn expand_optional(col: &str) -> Vec<String> {
+    let mut cmd: String = col.split_whitespace().next().unwrap_or("").to_string();
+    while let (Some(a), Some(b)) = (cmd.find('['), cmd.find(']')) {
+        if a > b { break; }
+        cmd.replace_range(a..=b, "");
+    }
+    if !cmd.starts_with(':') { return Vec::new(); }
+    looks_like_command(&cmd).then_some(cmd).into_iter().collect()
+}
+
+fn parse_table(text: &str) -> Vec<RefEntry> {
+    let mut out: Vec<RefEntry> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('|') {
+            let Some((tag, cols)) = rest.split_once('|') else { continue };
+            let Some(cmd) = tag_command(tag) else { continue };
+            let desc = cols.split('\t').rfind(|c| !c.trim().is_empty()).unwrap_or("").trim();
+            // index.txt starts the description with a note number ("2  put ...")
+            let desc = desc.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
+            let mut commands = vec![cmd];
+            // ":q[uit]!" is shown in the second column; the short form keeps the "!"
+            for short in expand_optional(cols.split('\t').find(|c| !c.trim().is_empty()).unwrap_or("")) {
+                if !commands.contains(&short) { commands.push(short); }
+            }
+            out.push(RefEntry { tags: vec![tag.to_string()], question: desc.to_string(), body: line.to_string(), commands });
+        } else if line.starts_with('\t') && !line.trim().is_empty() {
+            if let Some(e) = out.last_mut().filter(|e| e.body.lines().count() < 4) {
+                e.question = format!("{} {}", e.question, line.trim()).trim().to_string();
+                e.body = format!("{}\n{}", e.body, line);
+            }
+        } else if let Some(e) = out.last_mut() {
+            // stop extending once the table row ended
+            e.body.push('\n');
+        }
+    }
+    for e in &mut out { e.body = e.body.trim().to_string(); e.question = truncate(&e.question, 120); }
+    out.retain(|e| !e.question.is_empty());
+    out
+}
+
+// ":q[uit]!\t\tQuit without writing" -> ":q!", '- "grn" is mapped to ...' -> "grn"
+fn definition_command(line: &str) -> Option<String> {
+    if let Some(rest) = line.strip_prefix("- \"") {
+        let (cmd, tail) = rest.split_once('"')?;
+        return (tail.trim_start().starts_with("is mapped") && looks_like_command(cmd)).then(|| cmd.to_string());
+    }
+    if line.starts_with(char::is_whitespace) || !line.contains('\t') { return None; }
+    // ":wq {file}" is a variant of the entry above, not a task of its own
+    if line.split('\t').next()?.contains('{') { return None; }
+    // "CTRL-W gf" -> "CTRL-Wgf", ":tabe[dit] {file}" -> ":tabe[dit]"
+    let syntax: String = line.split('\t').next()?.split_whitespace()
+        .take_while(|w| !w.starts_with(['{', '[', '+', '|', '"']))
+        .collect();
+    // "2." is a list item; "<" and ">" need a motion
+    if (syntax.len() > 1 && syntax.ends_with('.')) || matches!(syntax.as_str(), "<" | ">") { return None; }
+    let mut cmd = String::new();
+    let mut depth = 0;
+    for c in syntax.chars() {
+        match c { '[' => depth += 1, ']' => depth -= 1, _ if depth == 0 => cmd.push(c), _ => {} }
+    }
+    let cmd = ctrl_keys(&cmd);
+    looks_like_command(&cmd).then_some(cmd)
+}
+
+// "CTRL-R" -> "<C-R>", "CTRL-W_v" -> "<C-W>v", "CTRL-X_CTRL-P" -> "<C-X><C-P>"
+fn ctrl_keys(key: &str) -> String {
+    if !key.contains("CTRL-") { return key.to_string(); }
+    let mut out = String::new();
+    let mut rest = key;
+    while let Some(i) = rest.find("CTRL-") {
+        out.push_str(rest[..i].trim_end_matches('_'));
+        let after = &rest[i + 5..];
+        let Some(c) = after.chars().next() else { out.push_str("CTRL-"); break };
+        out.push_str(&format!("<C-{c}>"));
+        rest = after[c.len_utf8()..].trim_start_matches('_');
+    }
+    out.push_str(rest);
+    out
+}
+
+struct Section { heading: String, body: String, tag: String }
 
 fn parse_usr_manual(text: &str, fname: &str) -> (String, Vec<Section>) {
     let lines: Vec<&str> = text.lines().collect();
@@ -263,7 +444,9 @@ fn parse_section_heading(line: &str) -> Option<(String, String)> {
     let b = parts.next().unwrap_or("");
     if a.is_empty() || b.is_empty() || parts.next().is_some() { return None; }
     if !a.chars().all(|c| c.is_ascii_digit()) || !b.chars().all(|c| c.is_ascii_digit()) { return None; }
-    let heading = rest[end+1..].trim().to_string();
+    // drop trailing help tags: "Substitution\t\t*find-replace*" -> "Substitution"
+    let after = &rest[end + 1..];
+    let heading = after[..after.find('*').unwrap_or(after.len())].trim().to_string();
     if heading.is_empty() { return None; }
     Some((tag.to_string(), heading))
 }
@@ -325,11 +508,36 @@ fn looks_like_command(s: &str) -> bool {
     if s.contains(' ') {
         return s.starts_with(':') && s.len() < 25;
     }
-    let has_cmd = s.chars().any(|c| c.is_ascii_digit() || ":<>@#%$^*[]{}'`/?!.-_=+\"".contains(c))
-        || s.chars().any(|c| c.is_ascii_uppercase());
-    let is_short = s.chars().all(|c| c.is_ascii_alphabetic()) && s.len() <= 4;
-    let is_ctrl = s.starts_with("<") && s.ends_with(">");
-    has_cmd || is_short || is_ctrl
+    // Ex commands: ":wq", ":q!", ":%s/a/b/g"
+    if let Some(rest) = s.strip_prefix(':') {
+        // ":e[dit][!]" is help notation for ":e"/":edit", which come from the tags
+        return rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '%') && !rest.contains('[');
+    }
+    // key notation, possibly followed by keys: "<C-r>", "<C-w>v"
+    if s.starts_with('<') && s.contains('>') {
+        return s.len() > 2;
+    }
+    if s.chars().all(|c| c.is_ascii_digit()) || s.starts_with('-') || s.starts_with('+') || s.contains("//") {
+        return false;
+    }
+    // words like "WORD", "LSP"
+    if s.len() >= 3 && s.chars().all(|c| c.is_ascii_uppercase()) {
+        return false;
+    }
+    let first = s.chars().next().unwrap_or(' ');
+    if s.len() > 2 && s.chars().all(|c| c == first) && !first.is_ascii_alphabetic() {
+        return false; // "====", "----"
+    }
+    if matches!(s, "to" | "me" | "of" | "on" | "in" | "is" | "it" | "at" | "an" | "as" | "be" | "by" | "or" | "no" | "so" | "up" | "we" | "if") {
+        return false;
+    }
+    // optional count, then a few keys: "3w", "dd", "gU", "ciw"
+    let keys = s.trim_start_matches(|c: char| c.is_ascii_digit());
+    if keys.is_empty() || keys.len() > 4 { return false; }
+    if keys.len() >= 3 && keys.chars().all(|c| c.is_ascii_lowercase()) {
+        return "dcyvgz".contains(keys.chars().next().unwrap_or(' '));
+    }
+    !keys.chars().any(|c| c.is_ascii_digit())
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -352,12 +560,25 @@ fn seed_fallback(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 fn tokenize(s: &str) -> Vec<String> {
-    let stop = ["how", "do", "the", "in", "to", "is", "my", "me", "of", "and", "or", "can", "what", "i", "a"];
-    s.to_lowercase()
+    let stop = [
+        "how", "do", "the", "in", "to", "is", "my", "me", "of", "and", "or", "can", "what", "i", "a",
+        "please", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "this", "that", "there", "then", "from", "with", "for", "on", "at", "by", "as", "be", "so", "up", "if", "it",
+        "current", "currently", "whole", "entire", "vim", "nvim", "neovim",
+    ];
+    let mut toks: Vec<String> = s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '/')
         .filter(|w| w.len() > 1 && !stop.contains(w))
         .map(|w| w.to_string())
-        .collect()
+        .collect();
+    // "new tab" means a tab page; plain "tab" otherwise ranks the <Tab>/indent sections first
+    let page_verbs = ["new", "open", "close", "next", "previous", "switch", "move", "goto", "go"];
+    if toks.iter().any(|t| page_verbs.contains(&t.as_str())) {
+        for t in toks.iter_mut() {
+            if t == "tab" || t == "tabs" { *t = "tabpage".to_string(); }
+        }
+    }
+    toks
 }
 
 fn token_forms(tok: &str) -> Vec<String> {
@@ -407,6 +628,12 @@ fn synonyms(tok: &str) -> &'static [&'static str] {
         "motion" | "move" | "movement" => &["move", "motion", "word"],
         "scroll" | "scrolling" => &["scroll", "scrolling"],
         "visual" | "select" | "selection" => &["visual", "select"],
+        "switch" => &["switch", "window", "tab", "buffer"],
+        "start" | "begin" | "beginning" | "top" | "first" => &["start", "first", "top"],
+        "end" | "last" | "bottom" => &["end", "last", "bottom"],
+        "append" | "insert" => &["append", "insert"],
+        "show" | "display" | "list" => &["show", "display", "list"],
+        "highlight" | "hl" => &["highlight", "hlsearch"],
         _ => &[],
     }
 }
@@ -478,23 +705,70 @@ fn fuzzy_match(tok: &str, hay: &str) -> bool {
 }
 
 fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
-    // Prefer FTS5 (bm25 ranking, synonym-expanded) then fall back to fuzzy scan.
-    if let Some(hits) = search_fts(conn, query, limit)
-        && !hits.is_empty()
-    {
-        return Ok(hits);
+    // Try FTS5 first; if score is weak, merge in fuzzy scan for typo tolerance.
+    let mut fts_hits = search_fts(conn, query, limit).unwrap_or_default();
+    
+    // If FTS found nothing or top result has weak score (<100), also run fuzzy scan
+    let needs_fuzzy = fts_hits.is_empty() || (fts_hits.first().map(|h| h.score).unwrap_or(0) < 100);
+    
+    if !needs_fuzzy {
+        return Ok(fts_hits);
     }
-    search_scan(conn, query, limit)
+    
+    let scan_hits = search_scan(conn, query, limit)?;
+    
+    // Merge scan results, keeping FTS deduped
+    let mut seen: std::collections::HashSet<String> = fts_hits.iter().map(|h| h.question.clone()).collect();
+    for hit in scan_hits {
+        if seen.insert(hit.question.clone()) {
+            fts_hits.push(hit);
+        }
+    }
+    
+    fts_hits.sort_by_key(|h| std::cmp::Reverse(h.score));
+    fts_hits.truncate(limit);
+    Ok(fts_hits)
 }
 
 // Small rules-based answers for "close/quit this" in the UI the user is currently in.
 // The manual DB has no dashboard/explorer/terminal sections, so search can't cover these.
 fn context_hint(context: &str, query: &str) -> Option<Hit> {
     let expanded = expand_tokens(&tokenize(query));
-    let closing = expanded.iter().any(|t| matches!(t.as_str(), "quit" | "exit" | "close" | "leave" | "bye" | "wq"));
+    let has = |words: &[&str]| expanded.iter().any(|t| words.contains(&t.as_str()));
+    let closing = has(&["quit", "exit", "close", "leave", "bye", "wq"]);
+    let leaving = closing || has(&["escape", "esc", "stop", "normal"]);
+    // mode questions go first: "exit insert mode" is about <Esc>, not :wq
+    let mode: Option<(&str, &str, Vec<&str>)> = if has(&["insert"]) && leaving {
+        Some(("Leave insert mode", "Press <Esc> (or <C-[>) to go back to Normal mode.", vec!["<Esc>", "<C-[>"]))
+    } else if has(&["visual", "selection"]) {
+        if has(&["copy", "yank"]) {
+            Some(("Copy the selection", "In Visual mode, press y to yank the selection.", vec!["y"]))
+        } else if has(&["delete", "remove", "cut"]) {
+            Some(("Delete the selection", "In Visual mode, press d to delete the selection.", vec!["d"]))
+        } else if has(&["indent", "unindent", "outdent"]) {
+            Some(("Indent the selection", "In Visual mode, press > to indent or < to unindent.", vec![">", "<"]))
+        } else if leaving {
+            Some(("Leave visual mode", "Press <Esc> to go back to Normal mode.", vec!["<Esc>"]))
+        } else {
+            None
+        }
+    } else if context == "terminal" && has(&["normal", "escape", "esc", "scroll"]) {
+        Some(("Leave terminal mode", "Press <C-\\><C-n> to go to Normal mode, then scroll or copy as usual.", vec!["<C-\\><C-n>"]))
+    } else {
+        None
+    };
+    if let Some((question, answer, commands)) = mode {
+        return Some(Hit {
+            question: question.to_string(),
+            answer: answer.to_string(),
+            commands: commands.iter().map(|s| s.to_string()).collect(),
+            score: 1000,
+            source: "context".to_string(),
+        });
+    }
     if !closing { return None; }
     // don't override an explicit target, e.g. "close the window" or "quit vim"
-    if expanded.iter().any(|t| matches!(t.as_str(), "window" | "split" | "tab" | "file" | "panel" | "terminal" | "other" | "vim" | "neovim" | "editor" | "all")) {
+    if expanded.iter().any(|t| matches!(t.as_str(), "window" | "split" | "tab" | "tabpage" | "file" | "panel" | "terminal" | "other" | "vim" | "neovim" | "editor" | "all")) {
         return None;
     }
     let (question, answer, commands): (&str, &str, Vec<&str>) = match context {
@@ -518,14 +792,15 @@ fn context_hint(context: &str, query: &str) -> Option<Hit> {
 
 fn search_fts(conn: &Connection, query: &str, limit: usize) -> Option<Vec<Hit>> {
     let q = fts_query(query)?;
+    // bm25 picks candidates; rerank() orders them
     let mut stmt = conn.prepare(
         "SELECT qa.question, qa.answer, qa.commands, qa.tags, qa.source, bm25(qa_fts, 5.0, 1.0, 3.0, 2.0, 1.0) AS rank
          FROM qa_fts JOIN qa ON qa.id = qa_fts.rowid
          WHERE qa_fts MATCH ?1
          ORDER BY rank
-         LIMIT ?2"
+         LIMIT 200"
     ).ok()?;
-    let rows = stmt.query_map(params![q, limit as i64], |row| {
+    let rows = stmt.query_map(params![q], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -535,15 +810,64 @@ fn search_fts(conn: &Connection, query: &str, limit: usize) -> Option<Vec<Hit>> 
             row.get::<_, f64>(5).unwrap_or(0.0),
         ))
     }).ok()?;
+    let tokens = tokenize(query);
     let mut hits: Vec<Hit> = Vec::new();
     for row in rows.flatten() {
-        let (question, answer, commands_json, _tags, source, rank) = row;
+        let (question, answer, commands_json, tags, source, rank) = row;
         let commands: Vec<String> = serde_json::from_str(&commands_json).unwrap_or_default();
-        // bm25 returns smaller (more negative) = better; invert for display score
-        let score = (-rank * 100.0) as i64;
+        // the quick reference is exactly "command + short description", the best answer source
+        let bonus = if source.starts_with("quickref") { 2 } else { 0 };
+        let score = (rerank(&tokens, &question, &tags, &commands, &answer) + bonus) * 100 - rank as i64;
         hits.push(Hit { question, answer, commands, score, source });
     }
+    hits.sort_by_key(|h| std::cmp::Reverse(h.score));
+    // a command that several good matches agree on (manual, reference, quickref) is likely the answer
+    let top: Vec<Vec<String>> = hits.iter().take(40).map(|h| h.commands.clone()).collect();
+    for h in hits.iter_mut().take(40) {
+        let votes = top.iter().filter(|c| c.iter().any(|x| h.commands.contains(x))).count() as i64 - 1;
+        h.score += votes * 150;
+    }
+    hits.sort_by_key(|h| std::cmp::Reverse(h.score));
+    hits.truncate(limit);
     Some(hits)
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).flat_map(token_forms).collect()
+}
+
+// Score one candidate: words the user typed count more than their synonyms, the title, tags and
+// commands count more than the body, and covering every word of the question counts most.
+fn rerank(tokens: &[String], question: &str, tags: &str, commands: &[String], answer: &str) -> i64 {
+    let first_line = answer.lines().next().unwrap_or("");
+    let fields: [(Vec<String>, i64); 5] = [
+        (words(question), 6),
+        (words(tags), 5),
+        (words(&commands.join(" ")), 5),
+        (words(first_line), 3),
+        (words(answer), 1),
+    ];
+    let field_score = |forms: &[String]| -> i64 {
+        fields.iter()
+            .filter(|(ws, _)| ws.iter().any(|w| forms.iter().any(|f| w == f || (f.len() >= 4 && w.starts_with(f.as_str())))))
+            .map(|(_, wt)| *wt)
+            .max()
+            .unwrap_or(0)
+    };
+    let mut score = 0;
+    let mut covered = 0;
+    for t in tokens {
+        let forms = token_forms(t);
+        let direct = field_score(&forms);
+        let syn_forms: Vec<String> = forms.iter().flat_map(|f| synonyms(f).iter().map(|s| s.to_string())).collect();
+        let via_syn = field_score(&syn_forms)* 3 / 4;
+        let best = direct.max(via_syn);
+        if best > 0 { covered += 1; }
+        score += best;
+    }
+    let n = tokens.len().max(1) as i64;
+    // all words matched beats many matches of one word
+    score + 12 * covered * covered / n + if commands.is_empty() { 0 } else { 2 }
 }
 
 fn search_scan(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
@@ -697,8 +1021,10 @@ mod tests {
 
     #[test]
     fn tokenize_drops_stopwords_and_case() {
-        assert_eq!(tokenize("How do I quit Vim?"), vec!["quit", "vim"]);
+        assert_eq!(tokenize("How do I quit Vim?"), vec!["quit"]);
         assert!(tokenize("what is a").is_empty());
+        assert_eq!(tokenize("open a new tab"), vec!["open", "new", "tabpage"]);
+        assert_eq!(tokenize("indent with tabs"), vec!["indent", "tabs"]);
     }
 
     #[test]
@@ -718,9 +1044,9 @@ mod tests {
 
     #[test]
     fn fts_query_builds_prefix_or_terms() {
-        let q = fts_query("quit vim").unwrap();
+        let q = fts_query("quit window").unwrap();
         assert!(q.contains("\"quit\"*"));
-        assert!(q.contains("\"vim\"*"));
+        assert!(q.contains("\"window\"*"));
         assert!(q.contains(" OR "));
         assert_eq!(fts_query("how do i"), None);
     }
@@ -741,6 +1067,49 @@ mod tests {
         assert_eq!(context_hint("dashboard", "save the file"), None);
         let buffer = context_hint("buffer", "close it").unwrap();
         assert_eq!(buffer.commands[0], ":wq");
+        assert_eq!(context_hint("buffer", "how do I exit insert mode").unwrap().commands[0], "<Esc>");
+        assert_eq!(context_hint("", "copy visual selection").unwrap().commands, vec!["y"]);
+        assert_eq!(context_hint("terminal", "scroll up").unwrap().commands, vec!["<C-\\><C-n>"]);
+        assert_eq!(context_hint("buffer", "insert a line"), None);
+    }
+
+    #[test]
+    fn reference_entries_get_commands_from_tags_and_definitions() {
+        let text = "\t\t\t\t\t\t\t*:q* *:quit*\n:q[uit]\t\t\tQuit the current window.\n\n:q[uit]!\t\tQuit without writing.\n\n:wq {file}\t\tWrite to {file} and quit.\n\n\t\t\t\t\t\t\t*i_CTRL-X_CTRL-P*\nCTRL-X CTRL-P\t\tComplete backwards.\n\nLSP\t\t\t\t\t\t*lsp-defaults*\n- \"grn\" is mapped to |vim.lsp.buf.rename()|\n\t\t\t\t\t\t\t*'spell'*\n'spell'\t\tboolean\t(default off)\n";
+        let e = parse_reference(text);
+        let cmds: Vec<Vec<String>> = e.iter().map(|e| e.commands.clone()).collect();
+        assert_eq!(cmds[0], vec![":q", ":quit"]);
+        assert_eq!(cmds[1], vec![":q!"]);
+        assert!(!cmds.iter().any(|c| c.contains(&":wq".to_string())));
+        assert!(cmds.contains(&vec!["<C-X><C-P>".to_string()]));
+        assert!(cmds.contains(&vec!["grn".to_string()]));
+        assert!(cmds.iter().any(|c| c.contains(&":set spell".to_string())));
+    }
+
+    #[test]
+    fn short_commands_keep_the_bang() {
+        assert_eq!(expand_optional(":q[uit]!"), vec![":q!"]);
+        assert_eq!(expand_optional(":e[dit] {file}"), vec![":e"]);
+        assert_eq!(expand_optional("CTRL-W q"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn table_rows_become_entries() {
+        let e = parse_table("*Q_ud*\t\tUp-down motions\n\n|G|\tN  G\t\tgoto line N (default: last line), on the first\n\t\t\t   non-blank character\n|Q_pa|\tsection\n|p|\t\t[\"x]p\t\t2  put the text after the cursor\n");
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].commands, vec!["G"]);
+        assert!(e[0].question.ends_with("non-blank character"));
+        assert_eq!(e[1].question, "put the text after the cursor");
+    }
+
+    #[test]
+    fn junk_is_not_a_command() {
+        for junk in ["====", "to", "//", "file", "one", "me", "thirty4", "2001", "-o"] {
+            assert!(!looks_like_command(junk), "{junk}");
+        }
+        for ok in ["dd", ":q!", "<C-w>v", "3w", "G", "ciw", ">>"] {
+            assert!(looks_like_command(ok), "{ok}");
+        }
     }
 
     #[test]
@@ -750,6 +1119,10 @@ mod tests {
             Some(("03.1".to_string(), "Word movement".to_string()))
         );
         assert_eq!(parse_section_heading("*intro*"), None);
+        assert_eq!(
+            parse_section_heading("*10.2*\tSubstitution\t\t*find-replace*"),
+            Some(("10.2".to_string(), "Substitution".to_string()))
+        );
         assert_eq!(parse_section_heading("plain text"), None);
     }
 
@@ -763,20 +1136,32 @@ mod tests {
     }
 
     #[test]
-    fn truncate_respects_char_boundaries() {
-        assert_eq!(truncate("héllo", 2), "h...");
-        assert_eq!(truncate("short", 10), "short");
+    fn reseeds_and_reindexes_when_docs_change() {
+        let dir = std::env::temp_dir().join(format!("whatthe-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |body: &str| {
+            std::fs::write(dir.join("usr_01.txt"), format!("About the manuals\n\n*01.1*\tIntro\n\n{body}\n")).unwrap();
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        let d = dir.to_str().unwrap();
+
+        write("old text about zebras");
+        ensure_db(&conn, Some(d)).unwrap();
+        assert!(!search_fts(&conn, "zebras", 5).unwrap().is_empty());
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write("new text about giraffes");
+        ensure_db(&conn, Some(d)).unwrap();
+        assert!(search_fts(&conn, "zebras", 5).unwrap().is_empty());
+        let hits = search_fts(&conn, "giraffes", 5).unwrap();
+        assert_eq!(hits[0].source, "usr_01.txt 01.1");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn reference_entries_split_on_tags_and_rules() {
-        let (heading, tag) = reference_heading("Cursor motions\t\t\t\t\t*cursor-motions* *navigation*").unwrap();
-        assert_eq!((heading.as_str(), tag.as_str()), ("Cursor motions", "cursor-motions"));
-        assert!(reference_heading("Use *foo* here").is_none());
-        assert!(reference_heading("\t\t*operator-doubled*").is_none());
-
-        let sections = parse_reference("====\nx\t*x* *dl*\n  delete char\n\n====\nintro text\n");
-        assert_eq!(sections.len(), 1);
-        assert_eq!(sections[0].body, "delete char\n");
+    fn truncate_respects_char_boundaries() {
+        assert_eq!(truncate("héllo", 2), "h...");
+        assert_eq!(truncate("short", 10), "short");
     }
 }

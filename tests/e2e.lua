@@ -131,9 +131,9 @@ press("<Esc>")
 ok("esc closes the reopened bar", wait_for(function() return prompt_win() == nil end, 2000))
 
 -- 1) direct query
-local done, joined, lines = ask("how do I quit vim", "Getting out")
+local done, joined, lines = ask("how do I quit vim", "[Qq]uit")
 local sw = results_win()
-ok("quit query returned Getting out", joined:match("Getting out") ~= nil, "done=" .. tostring(done))
+ok("quit query returns a quit answer", joined:match("[Qq]uit") ~= nil, "done=" .. tostring(done))
 ok("quit query shows :q/ZZ", joined:match(":q") ~= nil or joined:match("ZZ") ~= nil)
 ok("quit query no error", not joined:match("^%s*Error:"))
 if sw then
@@ -153,12 +153,12 @@ preview(lines, 3)
 
 -- 2) fuzzy typo
 local d2, j2, l2 = ask("splitt window", "[Ss]plit")
-ok("fuzzy 'splitt window' returns split", j2:lower():match("split window") ~= nil or j2:lower():match("splitting windows") ~= nil, "done=" .. tostring(d2))
+ok("fuzzy 'splitt window' returns split", j2:lower():match("split a window") ~= nil, "done=" .. tostring(d2))
 ok("fuzzy split shows command", j2:match(":split") ~= nil or j2:match(":vsplit") ~= nil)
 
 -- 3) synonym exit -> quit
-local d3, j3 = ask("exit vim", "Getting out")
-ok("synonym 'exit vim' returns Getting out", j3:match("Getting out") ~= nil, "done=" .. tostring(d3))
+local d3, j3 = ask("exit vim", ":q")
+ok("synonym 'exit vim' returns :q", j3:match(":q") ~= nil, "done=" .. tostring(d3))
 
 -- 4) synonym yank -> copy
 local d4, j4 = ask("yank text", "Copy")
@@ -202,7 +202,7 @@ ok("2<keymap> closes the sidebar and reopens the question bar", wait_for(functio
 submit("exit vim")
 ok("2<keymap> re-ask is answered", wait_for(function()
   local rb = results_buf()
-  return rb ~= nil and table.concat(vim.api.nvim_buf_get_lines(rb, 0, -1, false), "\n"):match("Getting out") ~= nil
+  return rb ~= nil and table.concat(vim.api.nvim_buf_get_lines(rb, 0, -1, false), "\n"):match(":q") ~= nil
 end, 8000))
 ok("still one sidebar window after re-ask", #vim.api.nvim_list_wins() == wins_before + 1, "wins=" .. #vim.api.nvim_list_wins())
 
@@ -215,8 +215,8 @@ ok("explorer hint suggests q", (l8[1] or ""):match("explorer") ~= nil, l8[1])
 vim.bo[code_buf].filetype = "lazy"
 local _, _, l9 = ask("how to close the window", "window")
 ok("explicit window target skips dashboard hint", (l9[1] or ""):match("dashboard") == nil, l9[1])
-local _, j9b = ask("quit vim", "Getting out")
-ok("'quit vim' on dashboard still answers vim quit", j9b:match("Getting out") ~= nil or j9b:match(":qa") ~= nil, j9b:sub(1, 80))
+local _, j9b = ask("quit vim", ":q")
+ok("'quit vim' on dashboard still answers vim quit", j9b:match(":q") ~= nil, j9b:sub(1, 80))
 vim.bo[code_buf].filetype = ""
 
 -- one sidebar window at a time, focus never moves

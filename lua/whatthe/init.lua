@@ -88,13 +88,15 @@ local function run_query(query, context, cb)
   end)
 end
 
-local function render_results(buf, results, query)
+local function render_results(buf, results)
   local lines = {}
+  local sources = {} -- per line, so <CR> anywhere on a result opens its help
   local highlights = {} -- {line, col_start, col_end, hl}
-  local function add(text, hl)
+  local function add(text, hl, src)
     -- nvim_buf_set_lines rejects items containing newlines
     for part in tostring(text):gmatch("[^\n]+") do
       table.insert(lines, part)
+      table.insert(sources, src or "")
       if hl then table.insert(highlights, { #lines - 1, 0, -1, hl }) end
     end
   end
@@ -103,26 +105,36 @@ local function render_results(buf, results, query)
     add("  No matches. Try different words (e.g. \"quit\", \"split\", \"search replace\").", "Comment")
   else
     for i, r in ipairs(results) do
-      local cmds = table.concat(r.commands or {}, "  ")
-      add(string.format(" %d. %s", i, r.question or ""), "Title")
-      local ans = (r.answer or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-      add("    " .. ans, "Normal")
-      add("    " .. cmds, "Special")
+      local src = r.source or ""
+      -- stored questions are "Chapter - Section"; the section alone reads better
+      local title = (r.question or ""):gsub("^.- %- ", "", 1)
+      add(string.format(" %d. %s", i, title), "Title", src)
+      if r.commands and #r.commands > 0 then
+        add("    " .. table.concat(r.commands, "  "), "Special", src)
+      end
+      -- the manual sections are long; show only the first sentence, <CR> opens the full help
+      local first = (r.answer or ""):match("^(.-)\n%s*\n") or r.answer or ""
+      first = vim.trim(first:gsub("%s+", " "))
+      first = first:match("^(.-[.!?])%s") or first
+      if #first > 100 then first = first:sub(1, 97) .. "..." end
+      local where = (src ~= "" and src ~= "context" and src ~= "fallback") and ("  (" .. src .. ")") or ""
+      add("    " .. first .. where, "Comment", src)
       if i < #results then add("") end
     end
   end
+  vim.b[buf].whatthe_sources = sources
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
   local ns = vim.api.nvim_create_namespace("whatthe")
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   for _, h in ipairs(highlights) do
-    pcall(vim.api.nvim_buf_add_highlight, buf, ns, h[4], h[1], h[2], h[3])
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns, h[1], h[2], { end_col = h[3], hl_group = h[4] })
   end
 end
 
 -- Results live in a single right-hand sidebar: code stays visible and focused.
-local state = { win = nil, buf = nil }
+local state = { win = nil, buf = nil, augroup = vim.api.nvim_create_augroup("whatthe", { clear = true }) }
 
 local function close_sidebar()
   local win = state.win
@@ -151,7 +163,6 @@ local function ensure_sidebar(context)
   vim.bo[buf].modifiable = false
 
   local width = math.max(30, math.min(48, math.floor(vim.o.columns * 0.28)))
-  -- enter=false keeps focus in the code window (the sidebar is reference, not a place)
   local win = vim.api.nvim_open_win(buf, false, { split = "right", win = 0, width = width })
   vim.wo[win].winfixwidth = true
   vim.wo[win].wrap = true
@@ -160,8 +171,19 @@ local function ensure_sidebar(context)
   vim.wo[win].signcolumn = "no"
   vim.wo[win].foldcolumn = "0"
   vim.wo[win].winbar = sidebar_title(context)
+  
+  vim.keymap.set("n", "<CR>", function()
+    local src = (vim.b[buf].whatthe_sources or {})[vim.fn.line(".")] or ""
+    local tag = src:match("(%S+)$")
+    if tag and src ~= "context" and src ~= "fallback" then
+      close_sidebar()
+      vim.cmd("help " .. tag)
+    end
+  end, { buffer = buf, silent = true })
+  
   state.win, state.buf = win, buf
   vim.api.nvim_create_autocmd("WinClosed", {
+    group = state.augroup,
     callback = function(args)
       if state.win and tonumber(args.match) == state.win then state.win, state.buf = nil, nil end
     end,
@@ -246,18 +268,22 @@ function M.open()
         set_lines(buf, { "  Error: " .. err })
         return
       end
-      render_results(buf, results, q)
+      render_results(buf, results)
     end)
   end)
 end
 
 function M.setup(opts)
+  -- setup runs twice (plugin/ then the user's config): drop the previous keymap first
+  if M._mapped then pcall(vim.keymap.del, "n", M._mapped) end
+  M._mapped = nil
   M.config = vim.tbl_deep_extend("force", M.config, opts or {})
   vim.api.nvim_create_user_command("WhatThe", function() M.open() end, {
     desc = "Ask a natural language nvim question",
   })
   if M.config.keymap and M.config.keymap ~= "" then
     vim.keymap.set("n", M.config.keymap, function() M.open() end, { desc = "WhatThe: ask nvim question", silent = true })
+    M._mapped = M.config.keymap
   end
 end
 

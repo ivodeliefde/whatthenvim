@@ -1,0 +1,130 @@
+how do I quit vim	:q
+exit vim without saving	:q!
+save the file	:w
+go to line 50	G
+go to the end of the file	G
+move to end of line	$
+move to the start of the line	0
+delete a line	dd
+undo	u
+redo	<C-R>
+copy a line	yy
+paste	p
+search for a word	/
+search and replace	:s
+split window vertically	:vsplit
+split window	:split
+switch to the other window	<C-W>w
+open a new tab	:tabnew
+comment a line	gcc
+jump to definition	<C-]>
+rename variable	grn
+find references	grr
+code action	gra
+show documentation	K
+exit insert mode	<Esc>
+select all	ggVG
+indent a line	>>
+record a macro	q
+open a file	:e
+reload the file	:e
+next buffer	:bnext
+fold code	zf
+open all folds	zR
+jump back	<C-O>
+spell check	:set spell
+delete a word	dw
+change a word	cw
+replace a character	r
+join two lines	J
+go to the top of the file	gg
+move to the next word	w
+move one word back	b
+scroll down half a page	<C-D>
+center the cursor line on screen	zz
+find the matching bracket	%
+search backwards	?
+repeat the last search	n
+repeat the last change	.
+uppercase a word	gU
+close the current window	:close
+make the window bigger	<C-W>+
+close all other windows	:only
+list open buffers	:ls
+delete the buffer	:bdelete
+go to the next tab	gt
+visual block mode	<C-V>
+insert at the start of the line	I
+append at the end of the line	A
+open a new line below	o
+show line numbers	:set number
+save and quit	:wq
+write all files	:wall
+set a mark	m
+go to a mark	'
+close a fold	zc
+show the open quickfix list	:copen
+increment a number	<C-A>
+delete the current line	dd
+delete from cursor to end of line	D
+delete a whole word	dw
+yank the current line	yy
+put after the cursor	p
+put before the cursor	P
+undo the last change	u
+redo an undone change	<C-R>
+save the current file	:w
+quit without saving	:q!
+quit all windows	:qa
+write and close	:wq
+open a new window	:new
+split the window horizontally	:split
+split vertically	:vsplit
+close this window	:close
+move to the next window	<C-W>w
+make all windows the same size	<C-W>=
+go to the beginning of the file	gg
+go to the last line	G
+go to line 100	100G
+move one character left	h
+move one character right	l
+move down one line	j
+move up one line	k
+move to the next word	w
+move to the end of the word	e
+go to the first non-blank character	^
+go to the end of the line	$
+insert text at the cursor	i
+append after the cursor	a
+open a line above	O
+open a line below	o
+join this line with the next	J
+replace a single character	r
+change the whole line	cc
+copy the selected text in visual mode	y
+delete the selection	d
+indent the selection	>
+outdent the selection	<
+search for the next occurrence	n
+search for the previous occurrence	N
+repeat the last command	.
+start recording a macro	q
+play back the macro	@
+show the current file name	<C-G>
+reload the file from disk	:e!
+close the quickfix window	:cclose
+next item in the quickfix list	:cnext
+jump to the older position in the jump list	<C-O>
+jump to the newer position in the jump list	<C-I>
+show the tag under the cursor	<C-]>
+go back from a tag jump	<C-T>
+open the file under the cursor	gf
+format a paragraph	gq
+uppercase the word	gU
+lowercase the word	gu
+switch case of the character	~
+increment the number under the cursor	<C-A>
+decrement the number under the cursor	<C-X>
+start insert at the start of the line	I
+insert at the end of the line	A
+delete to the end of the word	dw
