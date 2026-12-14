@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ranking benchmark: for each "question<TAB>command" in tests/questions.tsv, check whether
+# Ranking benchmark: for each "question<TAB>command" in ${QUESTIONS:-tests/questions.tsv}, check whether
 # the command shows up in the top result (top1) or the top 3 (top3).
 # Usage: bash tests/bench.sh [-v]
 cd "$(dirname "$0")/.."
@@ -22,5 +22,5 @@ else:
     printf '%s %-32s want %-10s ' "$([ "$rank" = 1 ] && echo ok || ([ "$rank" = 0 ] && echo -- || echo "#$rank"))" "$q" "$want"
     "$bin" --limit 1 "$q" | python3 -c 'import json,sys; r=json.load(sys.stdin)["results"]; print(r and (r[0]["question"][:40], r[0]["commands"][:4]))'
   fi
-done < tests/questions.tsv
+done < ${QUESTIONS:-tests/questions.tsv}
 echo "top1 $top1/$n  top3 $top3/$n"

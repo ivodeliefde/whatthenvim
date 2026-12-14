@@ -33,3 +33,35 @@ fold code	zf
 open all folds	zR
 jump back	<C-O>
 spell check	:set spell
+delete a word	dw
+change a word	cw
+replace a character	r
+join two lines	J
+go to the top of the file	gg
+move to the next word	w
+move one word back	b
+scroll down half a page	<C-D>
+center the cursor line on screen	zz
+find the matching bracket	%
+search backwards	?
+repeat the last search	n
+repeat the last change	.
+uppercase a word	gU
+close the current window	:close
+make the window bigger	<C-W>+
+close all other windows	:only
+list open buffers	:ls
+delete the buffer	:bdelete
+go to the next tab	gt
+visual block mode	<C-V>
+insert at the start of the line	I
+append at the end of the line	A
+open a new line below	o
+show line numbers	:set number
+save and quit	:wq
+write all files	:wall
+set a mark	m
+go to a mark	'
+close a fold	zc
+show the open quickfix list	:copen
+increment a number	<C-A>
