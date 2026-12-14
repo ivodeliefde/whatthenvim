@@ -1,130 +1,199 @@
-how do I quit vim	:q
-exit vim without saving	:q!
-save the file	:w
-go to line 50	G
-go to the end of the file	G
-move to end of line	$
-move to the start of the line	0
-delete a line	dd
-undo	u
-redo	<C-R>
-copy a line	yy
-paste	p
-search for a word	/
-search and replace	:s
-split window vertically	:vsplit
-split window	:split
-switch to the other window	<C-W>w
-open a new tab	:tabnew
-comment a line	gcc
-jump to definition	<C-]>
-rename variable	grn
-find references	grr
-code action	gra
-show documentation	K
-exit insert mode	<Esc>
-select all	ggVG
-indent a line	>>
-record a macro	q
-open a file	:e
-reload the file	:e
-next buffer	:bnext
-fold code	zf
-open all folds	zR
-jump back	<C-O>
-spell check	:set spell
-delete a word	dw
-change a word	cw
-replace a character	r
-join two lines	J
-go to the top of the file	gg
-move to the next word	w
-move one word back	b
-scroll down half a page	<C-D>
-center the cursor line on screen	zz
-find the matching bracket	%
-search backwards	?
-repeat the last search	n
-repeat the last change	.
-uppercase a word	gU
-close the current window	:close
-make the window bigger	<C-W>+
-close all other windows	:only
-list open buffers	:ls
-delete the buffer	:bdelete
-go to the next tab	gt
-visual block mode	<C-V>
-insert at the start of the line	I
-append at the end of the line	A
-open a new line below	o
-show line numbers	:set number
-save and quit	:wq
-write all files	:wall
-set a mark	m
-go to a mark	'
-close a fold	zc
-show the open quickfix list	:copen
-increment a number	<C-A>
-delete the current line	dd
-delete from cursor to end of line	D
-delete a whole word	dw
-yank the current line	yy
-put after the cursor	p
-put before the cursor	P
-undo the last change	u
-redo an undone change	<C-R>
-save the current file	:w
-quit without saving	:q!
-quit all windows	:qa
-write and close	:wq
-open a new window	:new
-split the window horizontally	:split
-split vertically	:vsplit
-close this window	:close
-move to the next window	<C-W>w
-make all windows the same size	<C-W>=
-go to the beginning of the file	gg
-go to the last line	G
-go to line 100	100G
-move one character left	h
-move one character right	l
-move down one line	j
-move up one line	k
-move to the next word	w
-move to the end of the word	e
-go to the first non-blank character	^
-go to the end of the line	$
-insert text at the cursor	i
-append after the cursor	a
-open a line above	O
-open a line below	o
-join this line with the next	J
-replace a single character	r
-change the whole line	cc
-copy the selected text in visual mode	y
-delete the selection	d
-indent the selection	>
-outdent the selection	<
-search for the next occurrence	n
-search for the previous occurrence	N
-repeat the last command	.
-start recording a macro	q
-play back the macro	@
-show the current file name	<C-G>
-reload the file from disk	:e!
-close the quickfix window	:cclose
-next item in the quickfix list	:cnext
-jump to the older position in the jump list	<C-O>
-jump to the newer position in the jump list	<C-I>
-show the tag under the cursor	<C-]>
-go back from a tag jump	<C-T>
-open the file under the cursor	gf
-format a paragraph	gq
-uppercase the word	gU
-lowercase the word	gu
-switch case of the character	~
-increment the number under the cursor	<C-A>
-decrement the number under the cursor	<C-X>
-start insert at the start of the line	I
-insert at the end of the line	A
-delete to the end of the word	dw
+move one character left	h	motion	dev
+move one character right	l	motion	dev
+move down one line	j	motion	dev
+move up one line	k	motion	dev
+move to the beginning of the line	0|^	motion	dev
+move to the first non-blank character	^	motion	dev
+go to the end of the file	G	motion	dev
+jump to the top of the file	gg	motion	dev
+go to line 42	42G|:42	motion	dev
+move to the next word	w	motion	dev
+move to the end of the next word	e	motion	dev
+jump to the matching bracket	%	motion	dev
+move back one word	b	motion	dev
+go to the last character of the line	$	motion	dev
+jump back to where I was	<C-O>	motion	dev
+jump forward again	<C-I>	motion	holdout
+see the jumplist	:jumps	motion	holdout
+move to the top of the screen	H	motion	holdout
+move to the middle of the screen	M	motion	holdout
+move to the previous paragraph	{	motion	holdout
+delete a character	x	delete	dev
+delete the character before the cursor	X	delete	dev
+delete a word	dw	delete	dev
+delete to the end of the line	D	delete	dev
+delete the current line	dd	delete	dev
+delete three lines	3dd	delete	dev
+delete to the end of the file	dG	delete	dev
+change the word under the cursor	ciw|cw	delete	dev
+change the whole line	cc	delete	dev
+replace the character under the cursor	r	delete	dev
+join two lines	J	delete	dev
+delete everything inside the quotes	di"	delete	dev
+change to the end of the line	C	delete	dev
+substitute the character under the cursor	s	delete	holdout
+delete all blank lines	:g/^$/d	delete	holdout
+copy the current line	yy	yank	dev
+copy the word under the cursor	yiw	yank	dev
+paste after the cursor	p	yank	dev
+paste before the cursor	P	yank	dev
+copy to the system clipboard	"+y	yank	dev
+paste from the system clipboard	"+p	yank	dev
+duplicate the current line	yyp	yank	dev
+copy to the end of the line	y$	yank	dev
+replace the current line with the yanked text	Vp	yank	holdout
+copy three lines	3yy	yank	holdout
+undo the last change	u	undo	dev
+redo the last undone change	<C-R>	undo	dev
+repeat the last command	.	undo	dev
+repeat the last substitution	:&&|&	undo	dev
+show the undo tree	:undotree	undo	dev
+go back to an earlier change	:earlier	undo	dev
+go forward to a later change	:later	undo	holdout
+redo after moving around in the file	<C-R>	undo	holdout
+enter insert mode	i	insert	dev
+insert at the beginning of the line	I	insert	dev
+append at the end of the line	A	insert	dev
+open a new line below	o	insert	dev
+open a new line above	O	insert	dev
+leave insert mode	<Esc>	insert	dev
+autocomplete a word in insert mode	<C-N>	insert	dev
+insert a literal tab character	<C-V><Tab>	insert	holdout
+insert the contents of a register	<C-R>	insert	holdout
+search for a word	/	search	dev
+search backwards	?	search	dev
+search case insensitive	:set ignorecase	search	dev
+clear search highlighting	:noh	search	dev
+search for the word under the cursor	*	search	dev
+jump to the next match	n	search	dev
+jump to the previous match	N	search	dev
+find the next character on the line	f	search	dev
+find the previous character on the line	F	search	dev
+search in all files in the project	:vimgrep|:grep	search	holdout
+count how many times a pattern matches	:s	search	holdout
+replace all occurrences in the file	:%s	substitute	dev
+replace in the current line only	:s	substitute	dev
+replace with confirmation	:%s	substitute	dev
+replace only whole words	:%s	substitute	dev
+replace using a captured group	:s	substitute	holdout
+replace every occurrence in a visual selection	:s	substitute	holdout
+run a command on every line matching a pattern	:g	substitute	dev
+split the window	:split	windows	dev
+split the window vertically	:vsplit	windows	dev
+switch to the other window	<C-W>w	windows	dev
+close the current window	:close|<C-W>c	windows	dev
+make the window wider	<C-W>>	windows	dev
+make the window taller	<C-W>+	windows	dev
+make all windows the same size	<C-W>=	windows	dev
+close all other windows	<C-W>o	windows	dev
+move to the window below	<C-W>j	windows	dev
+rotate the windows	<C-W>r	windows	holdout
+swap the position of two windows	<C-W>x	windows	holdout
+open a new tab	:tabnew	tabs	dev
+close the tab	:tabclose	tabs	dev
+switch to the next tab	gt	tabs	dev
+go to the previous tab	gT	tabs	dev
+move the tab to the left	:tabmove	tabs	dev
+list all open tabs	:tabs	tabs	dev
+open a file in a new tab	:tabedit	tabs	dev
+go to the first tab	:tabfirst|1gt	tabs	holdout
+switch to the next buffer	:bnext	buffers	dev
+list the open buffers	:ls|:buffers	buffers	dev
+close the current buffer	:bd	buffers	dev
+open a buffer by name	:buffer	buffers	dev
+switch to the alternate buffer	<C-^>|:e#	buffers	dev
+open a buffer in a split	:sbuffer	buffers	holdout
+wipe a buffer completely	:bwipe	buffers	holdout
+open a file	:e	files	dev
+save the file	:w	files	dev
+save and quit	:wq|:x|ZZ	files	dev
+save the file under a new name	:w	files	dev
+reload the file from disk	:e!	files	dev
+open the file under the cursor	gf	files	dev
+quit without saving	:q!	files	dev
+quit all windows	:qa	files	dev
+write the file with sudo	:w	files	dev
+open the file explorer	:Explore	files	dev
+find a file by name	:find	files	dev
+save all open files	:wall	files	holdout
+change the working directory	:cd	files	holdout
+select the current line in visual mode	V	visual	dev
+select a rectangular block	<C-V>	visual	dev
+select everything in the file	ggVG	visual	dev
+indent the selection	>	visual	dev
+yank the selection	y	visual	dev
+comment the selected lines	gc	visual	dev
+sort the selected lines	:sort	visual	dev
+reselect the last visual selection	gv	visual	dev
+select a paragraph	vip	visual	holdout
+move the selected lines up	:move	visual	holdout
+start recording a macro	q	macros	dev
+stop recording the macro	q	macros	dev
+play back the last macro	@	macros	dev
+play the macro on every line	:normal	macros	dev
+see what is in a register	:reg	macros	dev
+record a macro into register a	qa	macros	dev
+run a normal mode command on all lines	:%normal	macros	holdout
+set a mark	m	marks	dev
+jump to a mark	'	marks	dev
+list all marks	:marks	marks	dev
+delete a mark	:delmarks	marks	dev
+jump to the start of the last inserted text	'^	marks	holdout
+fold the current block	zf	folds	dev
+open the fold under the cursor	zo	folds	dev
+close all folds	zM	folds	dev
+open all folds	zR	folds	dev
+delete the fold under the cursor	zd	folds	dev
+fold based on indentation	:set foldmethod=indent	folds	dev
+fold a function body	zfa{	folds	holdout
+rename a variable	grn	lsp	dev
+go to the definition of the symbol	<C-]>|gd	lsp	dev
+find all references to the symbol	grr	lsp	dev
+show documentation for the symbol	K	lsp	dev
+go to the next diagnostic	]d	lsp	dev
+go to the previous diagnostic	[d	lsp	dev
+show the available code actions	gra	lsp	dev
+go to the implementation of the symbol	gri	lsp	holdout
+show the signature help	<C-S>	lsp	holdout
+open the quickfix list	:copen	quickfix	dev
+go to the next quickfix entry	:cnext	quickfix	dev
+close the quickfix window	:cclose	quickfix	dev
+go to the previous quickfix entry	:cprev	quickfix	dev
+run make and fill the quickfix list	:make	quickfix	dev
+show the location list	:lopen	quickfix	holdout
+show line numbers	:set number	options	dev
+turn on the spell checker	:set spell	options	dev
+set the tab width to 4	:set tabstop	options	dev
+use spaces instead of tabs	:set expandtab	options	dev
+ignore case when searching	:set ignorecase	options	dev
+enable syntax highlighting	:syntax on|:set syntax	options	dev
+show the value of an option	:set	options	dev
+enable the mouse	:set mouse	options	dev
+set the colorscheme	:colorscheme	options	dev
+wrap long lines	:set wrap	options	dev
+show relative line numbers	:set relativenumber	options	holdout
+turn off the swap file	:set noswapfile	options	holdout
+check the spelling of the word under the cursor	z=	spelling	dev
+add the word to the dictionary	zg	spelling	dev
+go to the next misspelled word	]s	spelling	dev
+go to the previous misspelled word	[s	spelling	dev
+mark the word as wrongly spelled	zw	spelling	holdout
+open a terminal	:terminal	terminal	dev
+leave terminal normal mode	<C-\><C-n>	terminal	dev
+open a shell in a split	:terminal	terminal	holdout
+run a shell command	:!	cmdline	dev
+insert the output of a shell command into the buffer	:read	cmdline	dev
+repeat the last ex command	@:	cmdline	dev
+edit the current command line	<C-F>|q:	cmdline	dev
+run a normal mode command from the command line	:normal	cmdline	dev
+open the command line history window	q:	cmdline	holdout
+complete a file name on the command line	<Tab>	cmdline	holdout
+show the help for a command	:help	misc	dev
+show the current file name	<C-G>	misc	dev
+toggle paste mode	:set paste	misc	dev
+check the file type	:set filetype	misc	dev
+source the current file	:source	misc	dev
+see the nvim version	:version	misc	dev
+see the messages history	:messages	misc	dev
+check the errors from my config	:messages	misc	holdout
+show the current mode	:set showmode	misc	holdout
