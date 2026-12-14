@@ -49,7 +49,7 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
     };
     let dir = find_docdir(docdir);
     // bump the prefix when the seeded content changes so existing databases reseed
-    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v94 {}", doc_mtime(d))));
+    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v95 {}", doc_mtime(d))));
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
     // Without docs we keep whatever is stored; only reseed when the docs actually changed.
     let docs_changed = cur
@@ -147,6 +147,7 @@ fn seed_from_docs(conn: &Connection, dir: &std::path::Path) -> usize {
         .collect();
     files.sort();
     let mut total = 0usize;
+    let mut motions: Vec<(String, String, String)> = Vec::new();
     let mut stmt = match conn.prepare("INSERT INTO qa(question, answer, commands, tags, source) VALUES (?1, ?2, ?3, ?4, ?5)") {
         Ok(s) => s,
         Err(_) => return 0,
@@ -189,6 +190,12 @@ fn seed_from_docs(conn: &Connection, dir: &std::path::Path) -> usize {
         let fname = f.file_name().and_then(|n| n.to_str()).unwrap_or("ref");
         let entries = if matches!(fname, "index.txt" | "quickref.txt") { parse_table(&text) } else { parse_reference(&text) };
         for e in entries {
+            if fname == "motion.txt"
+                && let Some(key) = e.tags.iter().min_by_key(|t| t.chars().count())
+                && is_motion_key(key)
+            {
+                motions.push((key.clone(), e.question.clone(), e.body.clone()));
+            }
             let src = format!("{} {}", fname, e.tags[0]);
             let tags = format!("{} {}", fname.replace(".txt", ""), e.tags.join(" "));
             if stmt.execute(params![e.question, e.body, serde_json::to_string(&e.commands).unwrap_or("[]".into()), tags, src]).is_ok() {
@@ -196,7 +203,36 @@ fn seed_from_docs(conn: &Connection, dir: &std::path::Path) -> usize {
             }
         }
     }
+    // the manual documents "y{motion}" once; readers ask about the combination ("copy to the end of the line")
+    for (verb, op) in [("yank", "y"), ("delete", "d"), ("change", "c")] {
+        for (key, desc, body) in &motions {
+            let cmd = format!("{op}{key}");
+            let question = format!("{verb} {}", lower_first(desc.split('.').next().unwrap_or(desc).trim()));
+            let answer = format!("{cmd}\t\t{question}\n\n{}", truncate(body, 300));
+            let tags = format!("motion {cmd}");
+            let commands = serde_json::to_string(std::slice::from_ref(&cmd)).unwrap_or("[]".into());
+            if stmt.execute(params![question, answer, commands, tags, format!("motion.txt {cmd}")]).is_ok() {
+                total += 1;
+            }
+        }
+    }
     total
+}
+
+/// Keys that stand on their own in a combination: `$`, `w`, `iw`, `gg`, but not `f` or `r` (they need an argument).
+fn is_motion_key(t: &str) -> bool {
+    let mut cs = t.chars();
+    let first = cs.next().unwrap_or(' ');
+    let len = t.chars().count();
+    (len == 1 && !matches!(first, 'f' | 'F' | 't' | 'T' | 'r' | 'm' | 'q' | '@' | '\'' | '`' | 'i' | 'a' | 'z' | 'Z' | 'g'))
+        || (len == 2 && !matches!(first, 'f' | 'F' | 't' | 'T' | 'r' | 'm' | 'q' | '@' | '\'' | '`' | '<'))
+}
+
+fn lower_first(s: &str) -> String {
+    match s.char_indices().next() {
+        Some((_, c)) => format!("{}{}", c.to_lowercase(), &s[c.len_utf8()..]),
+        None => String::new(),
+    }
 }
 
 struct RefEntry { tags: Vec<String>, question: String, body: String, commands: Vec<String> }
@@ -867,7 +903,7 @@ fn rerank(tokens: &[String], question: &str, tags: &str, commands: &[String], an
     ];
     let field_score = |forms: &[String]| -> i64 {
         fields.iter()
-            .filter(|(ws, _)| ws.iter().any(|w| forms.iter().any(|f| w == f || (f.len() >= 4 && w.starts_with(f.as_str())))))
+            .filter(|(ws, _)| ws.iter().any(|w| forms.iter().any(|f| w == f || (f.len() >= 4 && w.len() >= 4 && (w.starts_with(f.as_str()) || f.starts_with(w.as_str()))))))
             .map(|(_, wt)| *wt)
             .max()
             .unwrap_or(0)
@@ -885,7 +921,7 @@ fn rerank(tokens: &[String], question: &str, tags: &str, commands: &[String], an
     }
     let n = tokens.len().max(1) as i64;
     // all words matched beats many matches of one word
-    score + 12 * covered * covered / n + if commands.is_empty() { 0 } else { 2 }
+    score + 8 * covered * covered / n + if commands.is_empty() { 0 } else { 2 }
 }
 
 fn search_scan(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
@@ -1175,6 +1211,16 @@ mod tests {
         assert_eq!(hits[0].source, "usr_01.txt 01.1");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn motion_keys_that_stand_alone() {
+        assert!(is_motion_key("$"));
+        assert!(is_motion_key("iw"));
+        assert!(is_motion_key("gg"));
+        assert!(!is_motion_key("f"));
+        assert!(!is_motion_key("r"));
+        assert!(!is_motion_key("<End>"));
     }
 
     #[test]
