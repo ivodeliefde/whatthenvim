@@ -37,8 +37,8 @@ copy the current line	yy	yank	dev
 copy the word under the cursor	yiw	yank	dev
 paste after the cursor	p	yank	dev
 paste before the cursor	P	yank	dev
-copy to the system clipboard	"+y	yank	dev
-paste from the system clipboard	"+p	yank	dev
+copy to the system clipboard	"+y|"*y	yank	dev
+paste from the system clipboard	"+p|"*p|"+P|"*P	yank	dev
 duplicate the current line	yyp	yank	dev
 copy to the end of the line	y$	yank	dev
 replace the current line with the yanked text	Vp	yank	holdout
@@ -71,10 +71,10 @@ find the next character on the line	f	search	dev
 find the previous character on the line	F	search	dev
 search in all files in the project	:vimgrep|:grep	search	holdout
 count how many times a pattern matches	:s	search	holdout
-replace all occurrences in the file	:%s	substitute	dev
+replace all occurrences in the file	:%s|:s	substitute	dev
 replace in the current line only	:s	substitute	dev
-replace with confirmation	:%s	substitute	dev
-replace only whole words	:%s	substitute	dev
+replace with confirmation	:%s|:s	substitute	dev
+replace only whole words	:%s|:s	substitute	dev
 replace using a captured group	:s	substitute	holdout
 replace every occurrence in a visual selection	:s	substitute	holdout
 run a command on every line matching a pattern	:g	substitute	dev

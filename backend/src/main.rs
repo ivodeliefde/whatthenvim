@@ -49,7 +49,7 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
     };
     let dir = find_docdir(docdir);
     // bump the prefix when the seeded content changes so existing databases reseed
-    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v95 {}", doc_mtime(d))));
+    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v96 {}", doc_mtime(d))));
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
     // Without docs we keep whatever is stored; only reseed when the docs actually changed.
     let docs_changed = cur
@@ -325,6 +325,14 @@ fn parse_reference(text: &str) -> Vec<RefEntry> {    let lines: Vec<&str> = text
 fn tag_command(tag: &str) -> Option<String> {
     // quickref section tags like "Q_pa"
     if tag.starts_with("Q_") { return None; }
+    // substitute flags are tagged ":s_g", ":s_c"; the typed form is ":s///g"
+    if let Some(flag) = tag.strip_prefix(":s_") {
+        return match flag.chars().count() {
+            1 => Some(format!(":s///{flag}")),
+            5 if flag == "flags" => Some(":s".to_string()),
+            _ => None,
+        };
+    }
     let key = match tag.split_once('_') {
         Some((m, k)) if matches!(m, "v" | "i" | "c" | "o" | "t" | "n") && !k.is_empty() => k,
         _ => tag,
@@ -545,6 +553,18 @@ fn extract_commands(body: &str) -> Vec<String> {
         }
         i += 1;
     }
+    // register prefixes typed in examples: "+y, "*p, "ay, "0p
+    for (i, c) in body.char_indices() {
+        if c != '"' { continue; }
+        let rest = &body[i + 1..];
+        let mut it = rest.chars();
+        if let (Some(reg), Some(cmd)) = (it.next(), it.next())
+            && (reg.is_ascii_alphanumeric() || matches!(reg, '+' | '*' | '_' | '-' | ':' | '/'))
+            && matches!(cmd, 'y' | 'p' | 'Y' | 'P')
+        {
+            push(format!("\"{reg}{cmd}"));
+        }
+    }
     // :ex commands on their own
     for line in body.lines() {
         let t = line.trim();
@@ -686,7 +706,7 @@ fn synonyms(tok: &str) -> &'static [&'static str] {
         "start" | "begin" | "beginning" | "top" | "first" => &["start", "first", "top"],
         "end" | "last" | "bottom" => &["end", "last", "bottom"],
         "append" | "insert" => &["append", "insert"],
-        "show" | "display" | "list" => &["show", "display", "list"],
+        "show" | "display" | "list" | "see" | "view" | "check" => &["show", "display", "list"],
         "highlight" | "hl" => &["highlight", "hlsearch"],
         _ => &[],
     }
