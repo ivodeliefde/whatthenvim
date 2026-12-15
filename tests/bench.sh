@@ -6,7 +6,7 @@
 #
 # Usage: bash tests/bench.sh [-v] [--split dev|holdout] [--save FILE] [--compare FILE] [category]
 #   --save FILE     write the per-question hits, for a later --compare
-#   --compare FILE  paired bootstrap of this run against a saved one: a difference is only real
+#   --compare FILE  paired bootstrap (top1 and top3) of this run against a saved one: a difference is only real
 #                   when its 95% interval excludes 0 (the set is small enough that +-1 question
 #                   is noise)
 cd "$(dirname "$0")/.."
@@ -82,13 +82,14 @@ if opts.get("--save"):
 
 if opts.get("--compare"):
     old = json.load(open(opts["--compare"]))
-    pairs = [(old[r[0]][0], r[3] == 1) for r in res if r[0] in old]
-    # paired: the same questions, so only the difference per question matters
-    diffs = [int(new) - int(before) for before, new in pairs]
-    k = len(diffs)
-    means = sorted(sum(random.choices(diffs, k=k)) / k for _ in range(4000))
-    lo, hi = means[int(0.025 * 4000)], means[int(0.975 * 4000)]
-    verdict = "real" if lo > 0 or hi < 0 else "noise"
-    print(f"vs {opts['--compare']}: top1 {100*sum(diffs)/k:+.1f} pts "
-          f"(95% {100*lo:+.1f} to {100*hi:+.1f}, n={k}) -> {verdict}")
+    for metric, idx in (("top1", 0), ("top3", 1)):
+        pairs = [(old[r[0]][idx], (r[3] == 1, r[3] != 0)[idx]) for r in res if r[0] in old]
+        # paired: the same questions, so only the difference per question matters
+        diffs = [int(new) - int(before) for before, new in pairs]
+        k = len(diffs)
+        means = sorted(sum(random.choices(diffs, k=k)) / k for _ in range(4000))
+        lo, hi = means[int(0.025 * 4000)], means[int(0.975 * 4000)]
+        verdict = "real" if lo > 0 or hi < 0 else "noise"
+        print(f"vs {opts['--compare']}: {metric} {100*sum(diffs)/k:+.1f} pts "
+              f"(95% {100*lo:+.1f} to {100*hi:+.1f}, n={k}) -> {verdict}")
 PY
