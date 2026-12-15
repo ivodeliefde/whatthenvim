@@ -49,7 +49,7 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
     };
     let dir = find_docdir(docdir);
     // bump the prefix when the seeded content changes so existing databases reseed
-    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v98 {}", doc_mtime(d))));
+    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v99 {}", doc_mtime(d))));
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
     // Without docs we keep whatever is stored; only reseed when the docs actually changed.
     let docs_changed = cur
@@ -264,6 +264,27 @@ fn mapped_api(line: &str) -> Option<String> {
     (api.starts_with("vim.") && words.len() > 1).then(|| words.join(" "))
 }
 
+// "hover({config})   *vim.lsp.buf.hover()*" followed by "    Displays hover information ..."
+// -> "vim.lsp.buf.hover()" => that first sentence: what the API does, in the manual's words
+fn api_summaries(lines: &[&str]) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim_end();
+        let Some(tag) = t.strip_suffix('*').and_then(|r| r.rsplit_once('*')).map(|(_, tag)| tag) else { continue };
+        if !tag.starts_with("vim.") || !tag.ends_with("()") { continue; }
+        let prose = lines[i + 1..].iter().map(|l| l.trim()).find(|l| !l.is_empty());
+        if let Some(p) = prose.filter(|p| p.chars().next().is_some_and(char::is_uppercase)) {
+            let sentence = p.split_once(". ").map_or(p, |(a, _)| a).trim_end_matches('.');
+            out.insert(tag.to_string(), sentence.to_string());
+        }
+    }
+    out
+}
+
+fn mapped_tag(line: &str) -> Option<&str> {
+    line.split("is mapped to |").nth(1)?.split('|').next()
+}
+
 // The fixed header lines of an option definition in options.txt.
 fn option_header(l: &str) -> bool {
     ["(", "local to", "global", "Disallowed in", "{not available", "not in |", "only when"]
@@ -284,7 +305,9 @@ fn first_prose(body: &str) -> Option<&str> {
     })
 }
 
-fn parse_reference(text: &str) -> Vec<RefEntry> {    let lines: Vec<&str> = text.lines().collect();
+fn parse_reference(text: &str) -> Vec<RefEntry> {
+    let lines: Vec<&str> = text.lines().collect();
+    let apis = api_summaries(&lines);
     let is_rule = |l: &str| { let t = l.trim(); t.len() > 10 && (t.chars().all(|c| c == '=') || t.chars().all(|c| c == '-')) };
     let mut out = Vec::new();
     let mut i = 0;
@@ -320,18 +343,27 @@ fn parse_reference(text: &str) -> Vec<RefEntry> {    let lines: Vec<&str> = text
                     .find(|l| l.len() > 15 && !option_header(l))
                     .unwrap_or(desc);
             }
+            // "- `]d` jumps to the next diagnostic in the buffer. |]d-default|" -> the prose part
+            if let Some((_, tail)) = first.strip_prefix("- `").and_then(|r| r.split_once('`')) {
+                desc = tail.split(" |").next().unwrap_or(tail).trim();
+            }
             // "h" as a title says nothing; the description line does
             let syntax_heading = heading.starts_with(':') || heading.starts_with('[');
-            let question = match mapped_api(chunk[0]) {
-                Some(api) => api,
-                None if n == 0 && !syntax_heading && heading.len() >= desc.len() => heading.clone(),
-                None if syntax_heading => first_prose(&body).map_or_else(|| truncate(desc, 80), |p| truncate(p, 80)),
-                None => truncate(desc, 80),
+            let summary = mapped_tag(chunk[0]).and_then(|t| apis.get(t));
+            let question = match (summary, mapped_api(chunk[0])) {
+                (Some(s), _) => truncate(s, 80),
+                (None, Some(api)) => api,
+                (None, None) => match () {
+                    _ if n == 0 && !syntax_heading && heading.len() >= desc.len() => heading.clone(),
+                    _ if syntax_heading => first_prose(&body).map_or_else(|| truncate(desc, 80), |p| truncate(p, 80)),
+                    _ => truncate(desc, 80),
+                },
             };
             let mut commands: Vec<String> = cmd.into_iter().collect();
             if n == 0 {
                 if let Some(c) = chunk.first().and_then(|l| definition_command(l)) { commands.push(c); }
-                for t in &tags {
+                // a "- \"gra\" is mapped to ..." bullet is one key; the heading's tags belong to its siblings
+                for t in tags.iter().filter(|_| mapped_tag(chunk[0]).is_none()) {
                     if let Some(c) = tag_command(t).filter(|c| !commands.contains(c)) { commands.push(c); }
                 }
             }
@@ -416,11 +448,24 @@ fn definition_command(line: &str) -> Option<String> {
     let bullet = line.strip_prefix("- \"").and_then(|r| r.split_once('"'))
         .or_else(|| line.strip_prefix("- |").and_then(|r| r.split_once('|')));
     if let Some((cmd, tail)) = bullet {
-        return (tail.trim_start().starts_with("is mapped") && looks_like_command(cmd)).then(|| cmd.to_string());
+        // '- "gra" (Normal and Visual mode) is mapped to ...'
+        let tail = tail.trim_start();
+        let tail = if tail.starts_with('(') { tail.split_once(')').map_or(tail, |(_, t)| t.trim_start()) } else { tail };
+        return (tail.starts_with("is mapped") && looks_like_command(cmd)).then(|| cmd.to_string());
+    }
+    // diagnostic defaults: "- `]d` jumps to the next diagnostic in the buffer."; one space and a
+    // lowercase verb, so aligned option tables ("- `rgb`\t\tDecides ...") stay out
+    if let Some((cmd, tail)) = line.strip_prefix("- `").and_then(|r| r.split_once('`')) {
+        let prose = tail.strip_prefix(' ').is_some_and(|t| t.chars().next().is_some_and(|c| c.is_ascii_lowercase()));
+        let cmd = ctrl_keys(&cmd.replace("<C-w>", "<C-W>"));
+        return (prose && !cmd.starts_with(':') && looks_like_command(&cmd)).then_some(cmd);
     }
     if line.starts_with(char::is_whitespace) || !line.contains('\t') { return None; }
     // ":wq {file}" is a variant of the entry above, not a task of its own
     if line.split('\t').next()?.contains('{') { return None; }
+    // "2. qa\t- start recording" is a numbered list item, not a definition
+    let lead = line.split_whitespace().next()?;
+    if lead.len() > 1 && lead.ends_with('.') && lead[..lead.len() - 1].chars().all(|c| c.is_ascii_digit()) { return None; }
     // "CTRL-W gf" -> "CTRL-Wgf", ":tabe[dit] {file}" -> ":tabe[dit]"
     let syntax: String = line.split('\t').next()?.split_whitespace()
         .take_while(|w| !w.starts_with(['{', '[', '+', '|', '"']))
@@ -608,7 +653,7 @@ fn looks_like_command(s: &str) -> bool {
     // Ex commands: ":wq", ":q!", ":%s/a/b/g"
     if let Some(rest) = s.strip_prefix(':') {
         // ":e[dit][!]" is help notation for ":e"/":edit", which come from the tags
-        return rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '%') && !rest.contains('[');
+        return rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '%' || c == '!') && !rest.contains('[');
     }
     // key notation, possibly followed by keys: "<C-r>", "<C-w>v"
     if s.starts_with('<') && s.contains('>') {
@@ -1337,6 +1382,25 @@ mod tests {
         );
         assert_eq!(title_key("Open a new tabpage. "), title_key("open a new tabpage"));
         assert_ne!(title_key(":s///g"), title_key(":s///c"));
+    }
+
+    #[test]
+    fn lsp_and_diagnostic_defaults_become_entries() {
+        let text = "GLOBAL DEFAULTS\t\t\t\t\t*gra* *grn*\n- \"gra\" (Normal and Visual mode) is mapped to |vim.lsp.buf.code_action()|\n- \"grn\" is mapped to |vim.lsp.buf.rename()|\n\nDEFAULTS\t\t\t\t\t*diagnostic-defaults*\n- `]d` jumps to the next diagnostic in the buffer. |]d-default|\n- `rgb`\t\tDecides the color format.\n\ncode_action({opts})\t\t\t\t*vim.lsp.buf.code_action()*\n    Selects a code action available at cursor position.\n\nrename({new_name})\t\t\t\t*vim.lsp.buf.rename()*\n    Renames all references to the symbol under the cursor.\n";
+        let e = parse_reference(text);
+        let find = |c: &str| e.iter().find(|e| e.commands == vec![c.to_string()]).map(|e| e.question.clone());
+        assert_eq!(find("gra").as_deref(), Some("Selects a code action available at cursor position"));
+        assert_eq!(find("grn").as_deref(), Some("Renames all references to the symbol under the cursor"));
+        assert_eq!(find("]d").as_deref(), Some("jumps to the next diagnostic in the buffer."));
+        assert!(find("rgb").is_none());
+    }
+
+    #[test]
+    fn numbered_lists_are_not_definitions_and_bang_is_a_command() {
+        assert_eq!(definition_command("2. qa\t     - start recording into register 'a'"), None);
+        assert_eq!(definition_command("6. q\t     - stop recording"), None);
+        assert!(looks_like_command(":!"));
+        assert!(!looks_like_command(":["));
     }
 
     #[test]
