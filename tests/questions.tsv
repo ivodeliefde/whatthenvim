@@ -197,3 +197,4 @@ see the nvim version	:version	misc	dev
 see the messages history	:messages	misc	dev
 check the errors from my config	:messages	misc	holdout
 show the current mode	:set showmode	misc	holdout
+move the terminal to the left	<C-W>H	terminal	dev	terminal

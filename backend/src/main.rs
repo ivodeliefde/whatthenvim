@@ -801,12 +801,12 @@ fn fuzzy_match(tok: &str, hay: &str) -> bool {
     false
 }
 
-fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
+fn search(conn: &Connection, query: &str, limit: usize, context: &str) -> rusqlite::Result<Vec<Hit>> {
     // Several entries can share one command (:range, <C-W>gf, ...); the extra pool keeps enough
     // distinct commands to fill the sidebar after they are collapsed.
     let pool = limit * 4;
     // Try FTS5 first; if score is weak, merge in fuzzy scan for typo tolerance.
-    let mut fts_hits = search_fts(conn, query, pool).unwrap_or_default();
+    let mut fts_hits = search_fts(conn, query, pool, context).unwrap_or_default();
     
     // If FTS found nothing or top result has weak score (<100), also run fuzzy scan
     let needs_fuzzy = fts_hits.is_empty() || (fts_hits.first().map(|h| h.score).unwrap_or(0) < 100);
@@ -824,6 +824,41 @@ fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<
     }
 
     Ok(collapse(fts_hits, limit))
+}
+
+fn opens_terminal(query: &str) -> bool {
+    let expanded = expand_tokens(&tokenize(query));
+    expanded.iter().any(|t| matches!(t.as_str(), "open" | "new" | "start" | "launch" | "run" | "shell" | "split"))
+}
+
+// In a terminal, "move it left" is about the current window; phrase it the way the manual
+// describes the window command so <C-W>H/L/K/J wins over word motions.
+fn context_query(context: &str, query: &str) -> Option<String> {
+    if context != "terminal" { return None; }
+    // forms, not synonyms: synonyms of "top" include "start", which is an opening verb
+    let forms: Vec<String> = tokenize(query).iter().flat_map(|t| token_forms(t)).collect();
+    let has = |words: &[&str]| forms.iter().any(|t| words.contains(&t.as_str()));
+    if has(&[
+        "open", "new", "start", "launch", "run", "shell", "split", "resize", "close", "quit", "exit",
+        "leave", "scroll", "copy", "paste", "search", "find", "clear", "kill", "restart",
+    ]) {
+        return None;
+    }
+    let windowish = has(&["terminal", "window", "panel", "pane", "buffer"])
+        || has(&["move", "put", "place", "send", "dock", "position", "make", "drag"]);
+    if !windowish { return None; }
+    let dir = if has(&["left", "leftmost"]) {
+        "far left, using the full height"
+    } else if has(&["right", "rightmost"]) {
+        "far right, using the full height"
+    } else if has(&["top", "above", "upper"]) {
+        "very top, using the full width"
+    } else if has(&["bottom", "below", "lower"]) {
+        "very bottom, using the full width"
+    } else {
+        return None;
+    };
+    Some(format!("move the current window to be at the {dir} of the screen"))
 }
 
 // Small rules-based answers for "close/quit this" in the UI the user is currently in.
@@ -886,7 +921,7 @@ fn context_hint(context: &str, query: &str) -> Option<Hit> {
     })
 }
 
-fn search_fts(conn: &Connection, query: &str, limit: usize) -> Option<Vec<Hit>> {
+fn search_fts(conn: &Connection, query: &str, limit: usize, context: &str) -> Option<Vec<Hit>> {
     let q = fts_query(query)?;
     // bm25 picks candidates; rerank() orders them
     let mut stmt = conn.prepare(
@@ -922,6 +957,14 @@ fn search_fts(conn: &Connection, query: &str, limit: usize) -> Option<Vec<Hit>> 
     for h in hits.iter_mut().take(40) {
         let votes = top.iter().filter(|c| c.iter().any(|x| h.commands.contains(x))).count() as i64 - 1;
         h.score += votes * 150;
+    }
+    // you are already in a terminal: :terminal is not the answer to a question about this one
+    if context == "terminal" && !opens_terminal(query) {
+        for h in hits.iter_mut() {
+            if h.commands.iter().any(|c| matches!(c.as_str(), ":terminal" | ":te" | ":term")) {
+                h.score -= 500;
+            }
+        }
     }
     hits.sort_by_key(|h| std::cmp::Reverse(h.score));
     hits.truncate(limit);
@@ -1141,6 +1184,7 @@ fn main() {
         print!("{{\"ok\":false,\"error\":\"empty query\"}}");
         return;
     }
+    let search_query = context_query(&context, &query).unwrap_or_else(|| query.clone());
     let mut hits = if list {
         // return all
         match search_all(&conn) {
@@ -1148,7 +1192,7 @@ fn main() {
             Err(e) => { print!("{{\"ok\":false,\"error\":{}}}", json_str(&e.to_string())); return; }
         }
     } else {
-        match search(&conn, &query, limit) {
+        match search(&conn, &search_query, limit, &context) {
             Ok(h) => h,
             Err(e) => { print!("{{\"ok\":false,\"error\":{}}}", json_str(&e.to_string())); return; }
         }
@@ -1353,6 +1397,42 @@ mod tests {
     }
 
     #[test]
+    fn terminal_move_questions_use_window_words() {
+        assert_eq!(
+            context_query("terminal", "move the terminal to the left").as_deref(),
+            Some("move the current window to be at the far left, using the full height of the screen")
+        );
+        assert_eq!(
+            context_query("terminal", "send it to the bottom").as_deref(),
+            Some("move the current window to be at the very bottom, using the full width of the screen")
+        );
+        assert!(context_query("terminal", "make the terminal full height on the left").is_some());
+        assert!(context_query("terminal", "open a terminal on the left").is_none());
+        assert!(context_query("terminal", "scroll terminal to bottom").is_none());
+        assert!(context_query("general", "move the terminal to the left").is_none());
+        assert!(opens_terminal("open a terminal on the left"));
+        assert!(!opens_terminal("move the terminal to the left"));
+    }
+
+    #[test]
+    fn terminal_context_demotes_opening_a_terminal() {
+        let dir = std::env::temp_dir().join(format!("whatthe-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("usr_01.txt"),
+            "About the manuals\n\n*01.1*\tTerminal\n\n:terminal\nOpen a shell. Scroll the terminal buffer with keys.\n",
+        )
+        .unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_db(&conn, Some(dir.to_str().unwrap())).unwrap();
+        let general = search_fts(&conn, "scroll terminal buffer", 5, "general").unwrap();
+        let terminal = search_fts(&conn, "scroll terminal buffer", 5, "terminal").unwrap();
+        assert!(general[0].commands.contains(&":terminal".to_string()));
+        assert_eq!(terminal[0].score, general[0].score - 500);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn reseeds_and_reindexes_when_docs_change() {
         let dir = std::env::temp_dir().join(format!("whatthe-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1364,13 +1444,13 @@ mod tests {
 
         write("old text about zebras");
         ensure_db(&conn, Some(d)).unwrap();
-        assert!(!search_fts(&conn, "zebras", 5).unwrap().is_empty());
+        assert!(!search_fts(&conn, "zebras", 5, "general").unwrap().is_empty());
 
         std::thread::sleep(std::time::Duration::from_millis(20));
         write("new text about giraffes");
         ensure_db(&conn, Some(d)).unwrap();
-        assert!(search_fts(&conn, "zebras", 5).unwrap().is_empty());
-        let hits = search_fts(&conn, "giraffes", 5).unwrap();
+        assert!(search_fts(&conn, "zebras", 5, "general").unwrap().is_empty());
+        let hits = search_fts(&conn, "giraffes", 5, "general").unwrap();
         assert_eq!(hits[0].source, "usr_01.txt 01.1");
 
         std::fs::remove_dir_all(&dir).unwrap();

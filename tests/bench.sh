@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Ranking benchmark. Each line is "question<TAB>command[|alternative]<TAB>category<TAB>dev|holdout"
+# with an optional 5th column, the editor context passed as --context (e.g. terminal).
 # (a 2-column "question<TAB>command" file still works). A question is a hit when an
 # expected command shows up in the top result (top1) or in the top 3 (top3).
 #
@@ -31,13 +32,17 @@ for line in open(os.environ.get("QUESTIONS", "tests/questions.tsv")):
         continue
     cat = p[2] if len(p) > 2 else "other"
     split = p[3] if len(p) > 3 else "dev"
+    context = p[4] if len(p) > 4 else ""
     if only_cat and cat != only_cat or opts.get("--split") and split != opts["--split"]:
         continue
-    rows.append((p[0], p[1].lower().split("|"), cat))
+    rows.append((p[0], p[1].lower().split("|"), cat, context))
 
 def run(row):
-    q, want, cat = row
-    out = subprocess.run(["backend/target/release/whatthe", "--limit", "3", q], capture_output=True, text=True).stdout
+    q, want, cat, context = row
+    args = ["backend/target/release/whatthe", "--limit", "3"]
+    if context:
+        args += ["--context", context]
+    out = subprocess.run(args + [q], capture_output=True, text=True).stdout
     try:
         hits = json.loads(out)["results"]
     except Exception:
