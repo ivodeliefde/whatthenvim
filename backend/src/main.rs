@@ -49,7 +49,7 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
     };
     let dir = find_docdir(docdir);
     // bump the prefix when the seeded content changes so existing databases reseed
-    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v97 {}", doc_mtime(d))));
+    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v98 {}", doc_mtime(d))));
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
     // Without docs we keep whatever is stored; only reseed when the docs actually changed.
     let docs_changed = cur
@@ -271,6 +271,19 @@ fn option_header(l: &str) -> bool {
         .any(|p| l.starts_with(p))
 }
 
+// A heading like ":[range]sor[t][!] [b][f]..." is syntax, not a description; the prose line
+// under it says what the command does.
+fn first_prose(body: &str) -> Option<&str> {
+    body.lines().map(str::trim).find(|l| {
+        l.len() >= 20
+            && !l.starts_with(':')
+            && !l.starts_with('[')
+            && !l.starts_with("CTRL-")
+            && !l.starts_with('"')
+            && l.chars().filter(|c| c.is_lowercase()).count() >= 5
+    })
+}
+
 fn parse_reference(text: &str) -> Vec<RefEntry> {    let lines: Vec<&str> = text.lines().collect();
     let is_rule = |l: &str| { let t = l.trim(); t.len() > 10 && (t.chars().all(|c| c == '=') || t.chars().all(|c| c == '-')) };
     let mut out = Vec::new();
@@ -308,9 +321,11 @@ fn parse_reference(text: &str) -> Vec<RefEntry> {    let lines: Vec<&str> = text
                     .unwrap_or(desc);
             }
             // "h" as a title says nothing; the description line does
+            let syntax_heading = heading.starts_with(':') || heading.starts_with('[');
             let question = match mapped_api(chunk[0]) {
                 Some(api) => api,
-                None if n == 0 && heading.len() >= desc.len() => heading.clone(),
+                None if n == 0 && !syntax_heading && heading.len() >= desc.len() => heading.clone(),
+                None if syntax_heading => first_prose(&body).map_or_else(|| truncate(desc, 80), |p| truncate(p, 80)),
                 None => truncate(desc, 80),
             };
             let mut commands: Vec<String> = cmd.into_iter().collect();
@@ -808,10 +823,14 @@ fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<
         fts_hits.sort_by_key(|h| std::cmp::Reverse(h.score));
     }
 
-    // one row per command set: repeating the same command for three near-identical entries
-    // just hides the other answers
+    // one row per answer: the manual repeats a command (gf / gF) or lists the same text in two
+    // files, and two rows with the same title read like one answer printed twice
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    Ok(fts_hits.into_iter().filter(|h| seen.insert(h.commands.join(" "))).take(limit).collect())
+    Ok(fts_hits
+        .into_iter()
+        .filter(|h| seen.insert(h.commands.join(" ")) && seen.insert(title_key(&h.question)))
+        .take(limit)
+        .collect())
 }
 
 // Small rules-based answers for "close/quit this" in the UI the user is currently in.
@@ -914,6 +933,11 @@ fn search_fts(conn: &Connection, query: &str, limit: usize) -> Option<Vec<Hit>> 
     hits.sort_by_key(|h| std::cmp::Reverse(h.score));
     hits.truncate(limit);
     Some(hits)
+}
+
+// same title, different punctuation: ":s///g" and ":s///g." are one answer
+fn title_key(s: &str) -> String {
+    s.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect::<String>().trim().to_string()
 }
 
 fn words(s: &str) -> Vec<String> {
@@ -1177,6 +1201,17 @@ mod tests {
         assert!(cmds.contains(&vec!["<C-X><C-P>".to_string()]));
         assert!(cmds.contains(&vec!["grn".to_string()]));
         assert!(cmds.iter().any(|c| c.contains(&":set spell".to_string())));
+    }
+
+    #[test]
+    fn syntax_headings_get_their_prose_title() {
+        assert_eq!(first_prose(":[range]sor[t][!] [b][f]\n\tSort the lines.\n"), None);
+        assert_eq!(
+            first_prose(":[count]tabe[dit]\n\tOpen a new tab page and edit {file}.\n"),
+            Some("Open a new tab page and edit {file}.")
+        );
+        assert_eq!(title_key("Open a new tabpage. "), title_key("open a new tabpage"));
+        assert_ne!(title_key(":s///g"), title_key(":s///c"));
     }
 
     #[test]
