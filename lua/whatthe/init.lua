@@ -206,7 +206,8 @@ local function render_results(buf, results)
           end
         end
         if #plain > 0 then
-          add("    " .. table.concat(plain, "  ·  "), "Comment", src)
+          -- plain keys are the second thing you read; keep them at normal contrast
+          add("    " .. table.concat(plain, "  ·  "), nil, src)
         end
         add("    " .. title, nil, src)
       else
@@ -217,7 +218,8 @@ local function render_results(buf, results)
       first = readable(vim.trim(first:gsub("%s+", " ")))
       first = first:match("^(.-[.!?])%s") or first
       if #first > 78 then first = first:sub(1, 75) .. "..." end
-      add("    " .. first, "Comment", src)
+      -- descriptions stay brighter than colourscheme Comment, which is faint on light themes
+      add("    " .. first, nil, src)
       if i < #results then add("") end
     end
     add("")
