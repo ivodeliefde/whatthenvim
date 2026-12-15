@@ -115,12 +115,14 @@ M._health = {
 local function render_results(buf, results)
   local lines = {}
   local sources = {} -- per line, so <CR> anywhere on a result opens its help
+  local commands = {} -- per line, so y copies the command of the result under the cursor
   local highlights = {} -- {line, col_start, col_end, hl}
-  local function add(text, hl, src)
+  local function add(text, hl, src, cmd)
     -- nvim_buf_set_lines rejects items containing newlines
     for part in tostring(text):gmatch("[^\n]+") do
       table.insert(lines, part)
       table.insert(sources, src or "")
+      table.insert(commands, cmd or "")
       if hl then table.insert(highlights, { #lines - 1, 0, -1, hl }) end
     end
   end
@@ -130,11 +132,12 @@ local function render_results(buf, results)
   else
     for i, r in ipairs(results) do
       local src = r.source or ""
+      local cmd = table.concat(r.commands or {}, "  ")
       -- stored questions are "Chapter - Section"; the section alone reads better
       local title = (r.question or ""):gsub("^.- %- ", "", 1)
-      add(string.format(" %d. %s", i, title), "Title", src)
+      add(string.format(" %d. %s", i, title), "Title", src, cmd)
       if r.commands and #r.commands > 0 then
-        add("    " .. table.concat(r.commands, "  "), "Special", src)
+        add("    " .. cmd, "Special", src, cmd)
       end
       -- the manual sections are long; show only the first sentence, <CR> opens the full help
       local first = (r.answer or ""):match("^(.-)\n%s*\n") or r.answer or ""
@@ -142,11 +145,14 @@ local function render_results(buf, results)
       first = first:match("^(.-[.!?])%s") or first
       if #first > 100 then first = first:sub(1, 97) .. "..." end
       local where = (src ~= "" and src ~= "context" and src ~= "fallback") and ("  (" .. src .. ")") or ""
-      add("    " .. first .. where, "Comment", src)
+      add("    " .. first .. where, "Comment", src, cmd)
       if i < #results then add("") end
     end
+    add("")
+    add("  <CR> help · y copy · Esc close", "Comment")
   end
   vim.b[buf].whatthe_sources = sources
+  vim.b[buf].whatthe_commands = commands
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
@@ -164,6 +170,25 @@ local function close_sidebar()
   local win = state.win
   state.win, state.buf = nil, nil
   if win and vim.api.nvim_win_is_valid(win) then pcall(vim.api.nvim_win_close, win, true) end
+end
+
+-- The question bar is our own float so the keymap can dismiss it from inside.
+local prompt = { win = nil }
+
+local function close_prompt()
+  local win = prompt.win
+  prompt.win = nil
+  if win and vim.api.nvim_win_is_valid(win) then pcall(vim.api.nvim_win_close, win, true) end
+  -- closing a float while typing leaves insert mode on in the code window, which
+  -- would swallow the next keymap press
+  pcall(vim.cmd, "stopinsert")
+end
+
+-- Esc/q in the sidebar dismisses the whole thing, including a question bar kept open
+-- by live search
+local function dismiss()
+  close_sidebar()
+  close_prompt()
 end
 
 local function sidebar_title(context)
@@ -204,6 +229,18 @@ local function ensure_sidebar(context)
       vim.cmd("help " .. tag)
     end
   end, { buffer = buf, silent = true })
+
+  -- the whole point is to type the command somewhere else, so copying beats retyping
+  vim.keymap.set("n", "y", function()
+    local cmd = (vim.b[buf].whatthe_commands or {})[vim.fn.line(".")] or ""
+    if cmd == "" then return end
+    vim.fn.setreg("+", cmd)
+    vim.fn.setreg('"', cmd)
+    vim.api.nvim_echo({ { "copied " .. cmd, "Comment" } }, false, {})
+  end, { buffer = buf, silent = true, desc = "whatthe: copy the command" })
+
+  vim.keymap.set("n", "q", dismiss, { buffer = buf, silent = true, desc = "whatthe: close" })
+  vim.keymap.set("n", "<Esc>", dismiss, { buffer = buf, silent = true, desc = "whatthe: close" })
   
   state.win, state.buf = win, buf
   vim.api.nvim_create_autocmd("WinClosed", {
@@ -219,18 +256,6 @@ local function set_lines(buf, lines)
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
-end
-
--- The question bar is our own float so the keymap can dismiss it from inside.
-local prompt = { win = nil }
-
-local function close_prompt()
-  local win = prompt.win
-  prompt.win = nil
-  if win and vim.api.nvim_win_is_valid(win) then pcall(vim.api.nvim_win_close, win, true) end
-  -- closing a float while typing leaves insert mode on in the code window, which
-  -- would swallow the next keymap press
-  pcall(vim.cmd, "stopinsert")
 end
 
 local function ask(cb)
@@ -252,12 +277,16 @@ local function ask(cb)
     title_pos = "left",
   })
   prompt.win = win
+  local text = function() return vim.trim(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or "") end
+  local timer
+  local function stop() if timer then timer:stop() timer = nil end end
   local function submit()
-    local line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+    stop()
+    local q = text()
     close_prompt()
-    cb(vim.trim(line))
+    cb(q)
   end
-  local function cancel() close_prompt() end
+  local function cancel() stop() close_prompt() end
   local map = { buffer = buf, silent = true }
   vim.keymap.set({ "n", "i" }, "<CR>", submit, map)
   vim.keymap.set("i", "<C-c>", cancel, map)
@@ -267,6 +296,19 @@ local function ask(cb)
     -- space leader) dismisses the prompt; switch to a dedicated cancel key if that bites
     vim.keymap.set({ "n", "i" }, M.config.keymap, cancel, map)
   end
+  -- answers arrive in ~20ms, so search while typing instead of after <CR>; the timer keeps
+  -- it to one query per pause and is stopped by <CR>/<Esc> so a late answer cannot reopen
+  vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
+    buffer = buf,
+    callback = function()
+      stop()
+      timer = vim.defer_fn(function()
+        timer = nil
+        local q = text()
+        if q ~= "" then cb(q) end
+      end, 120)
+    end,
+  })
   vim.cmd("startinsert")
 end
 
@@ -281,20 +323,27 @@ function M.open()
     close_sidebar()
     if not reopen then return end
   end
-  ask(function(q)
+  local ctx = current_context()
+  local buf, asked = nil, 0
+  local function show(q)
     if q == "" then return end
-    local ctx = current_context()
-    local _, buf = ensure_sidebar(ctx)
-    set_lines(buf, { "  Searching..." })
+    if not (buf and vim.api.nvim_buf_is_valid(buf)) then
+      _, buf = ensure_sidebar(ctx)
+      set_lines(buf, { "  Searching..." })
+    end
+    asked = asked + 1
+    local mine = asked
     run_query(q, ctx, function(results, err)
-      if not vim.api.nvim_buf_is_valid(buf) then return end
+      -- a slower earlier query must not overwrite the answer to what was typed since
+      if not (buf and vim.api.nvim_buf_is_valid(buf)) or mine ~= asked then return end
       if err then
         set_lines(buf, { "  Error: " .. err })
         return
       end
       render_results(buf, results)
     end)
-  end)
+  end
+  ask(show)
 end
 
 function M.setup(opts)
