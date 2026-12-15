@@ -18,7 +18,7 @@ Close the buffer
 - `lua/whatthe/` opens a floating question bar and shows the answers in a
   right-hand sidebar. Your current window keeps focus, and the answers update
   as you type (a query takes about 20ms). Press `<CR>` on a result to open the
-  matching `:help` section and `y` to copy its command.
+  matching `:help` section.
 - `backend/` is a small Rust CLI that stores and searches entries in a local
   SQLite database (`~/.local/share/nvim/whatthe.db`). It runs offline and
   needs no server or account.
@@ -79,8 +79,9 @@ require("whatthe").setup({
 - Press the keymap (default `<leader>?`) or run `:WhatThe` and type a question.
   The sidebar answers while you type; `<CR>` keeps the answers and closes the
   question bar.
-- In the sidebar: `<CR>` opens the matching `:help` section, `y` copies the
-  command of the result under the cursor, `Esc` or `q` closes it.
+- In the sidebar: `<CR>` opens the matching `:help` section, `Esc` or `q` closes
+  it. Nothing is inserted or copied for you: you type the command yourself, which
+  is how you learn it.
 - Press the keymap again to close the sidebar. Use `2<keymap>` to close it and
   ask a new question.
 - The keymap, `<Esc>` or `<C-c>` closes the question bar.

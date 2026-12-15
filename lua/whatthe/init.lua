@@ -115,14 +115,12 @@ M._health = {
 local function render_results(buf, results)
   local lines = {}
   local sources = {} -- per line, so <CR> anywhere on a result opens its help
-  local commands = {} -- per line, so y copies the command of the result under the cursor
   local highlights = {} -- {line, col_start, col_end, hl}
-  local function add(text, hl, src, cmd)
+  local function add(text, hl, src)
     -- nvim_buf_set_lines rejects items containing newlines
     for part in tostring(text):gmatch("[^\n]+") do
       table.insert(lines, part)
       table.insert(sources, src or "")
-      table.insert(commands, cmd or "")
       if hl then table.insert(highlights, { #lines - 1, 0, -1, hl }) end
     end
   end
@@ -132,12 +130,11 @@ local function render_results(buf, results)
   else
     for i, r in ipairs(results) do
       local src = r.source or ""
-      local cmd = table.concat(r.commands or {}, "  ")
       -- stored questions are "Chapter - Section"; the section alone reads better
       local title = (r.question or ""):gsub("^.- %- ", "", 1)
-      add(string.format(" %d. %s", i, title), "Title", src, cmd)
+      add(string.format(" %d. %s", i, title), "Title", src)
       if r.commands and #r.commands > 0 then
-        add("    " .. cmd, "Special", src, cmd)
+        add("    " .. table.concat(r.commands, "  "), "Special", src)
       end
       -- the manual sections are long; show only the first sentence, <CR> opens the full help
       local first = (r.answer or ""):match("^(.-)\n%s*\n") or r.answer or ""
@@ -145,14 +142,13 @@ local function render_results(buf, results)
       first = first:match("^(.-[.!?])%s") or first
       if #first > 100 then first = first:sub(1, 97) .. "..." end
       local where = (src ~= "" and src ~= "context" and src ~= "fallback") and ("  (" .. src .. ")") or ""
-      add("    " .. first .. where, "Comment", src, cmd)
+      add("    " .. first .. where, "Comment", src)
       if i < #results then add("") end
     end
     add("")
-    add("  <CR> help · y copy · Esc close", "Comment")
+    add("  <CR> help · Esc close", "Comment")
   end
   vim.b[buf].whatthe_sources = sources
-  vim.b[buf].whatthe_commands = commands
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
@@ -229,15 +225,6 @@ local function ensure_sidebar(context)
       vim.cmd("help " .. tag)
     end
   end, { buffer = buf, silent = true })
-
-  -- the whole point is to type the command somewhere else, so copying beats retyping
-  vim.keymap.set("n", "y", function()
-    local cmd = (vim.b[buf].whatthe_commands or {})[vim.fn.line(".")] or ""
-    if cmd == "" then return end
-    vim.fn.setreg("+", cmd)
-    vim.fn.setreg('"', cmd)
-    vim.api.nvim_echo({ { "copied " .. cmd, "Comment" } }, false, {})
-  end, { buffer = buf, silent = true, desc = "whatthe: copy the command" })
 
   vim.keymap.set("n", "q", dismiss, { buffer = buf, silent = true, desc = "whatthe: close" })
   vim.keymap.set("n", "<Esc>", dismiss, { buffer = buf, silent = true, desc = "whatthe: close" })
