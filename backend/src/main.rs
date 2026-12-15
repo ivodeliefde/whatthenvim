@@ -49,7 +49,7 @@ fn ensure_db(conn: &Connection, docdir: Option<&str>) -> rusqlite::Result<()> {
     };
     let dir = find_docdir(docdir);
     // bump the prefix when the seeded content changes so existing databases reseed
-    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v96 {}", doc_mtime(d))));
+    let cur = dir.as_ref().map(|d| (d.to_string_lossy().to_string(), format!("v97 {}", doc_mtime(d))));
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM qa", [], |r| r.get(0))?;
     // Without docs we keep whatever is stored; only reseed when the docs actually changed.
     let docs_changed = cur
@@ -264,6 +264,13 @@ fn mapped_api(line: &str) -> Option<String> {
     (api.starts_with("vim.") && words.len() > 1).then(|| words.join(" "))
 }
 
+// The fixed header lines of an option definition in options.txt.
+fn option_header(l: &str) -> bool {
+    ["(", "local to", "global", "Disallowed in", "{not available", "not in |", "only when"]
+        .iter()
+        .any(|p| l.starts_with(p))
+}
+
 fn parse_reference(text: &str) -> Vec<RefEntry> {    let lines: Vec<&str> = text.lines().collect();
     let is_rule = |l: &str| { let t = l.trim(); t.len() > 10 && (t.chars().all(|c| c == '=') || t.chars().all(|c| c == '-')) };
     let mut out = Vec::new();
@@ -293,10 +300,11 @@ fn parse_reference(text: &str) -> Vec<RefEntry> {    let lines: Vec<&str> = text
             // first line is usually "gcc\t\t\tComment or uncomment ..."; the description is the last column
             let first = body.lines().next().unwrap_or("");
             let mut desc = first.split('\t').rfind(|s| !s.trim().is_empty()).unwrap_or(first).trim();
-            // option entries start with "(default off)" / "local to window" before the real text
-            if desc.starts_with('(') || desc.starts_with("local to") || desc.starts_with("global") {
+            // option entries start with their header ("(default off)", "local to window",
+            // "Disallowed in |modeline|.") before the real text
+            if option_header(desc) {
                 desc = body.lines().skip(1).map(str::trim)
-                    .find(|l| l.len() > 15 && !l.starts_with('(') && !l.starts_with("local to") && !l.starts_with("global"))
+                    .find(|l| l.len() > 15 && !option_header(l))
                     .unwrap_or(desc);
             }
             // "h" as a title says nothing; the description line does
@@ -779,29 +787,31 @@ fn fuzzy_match(tok: &str, hay: &str) -> bool {
 }
 
 fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
+    // Several entries can share one command (:range, <C-W>gf, ...); the extra pool keeps enough
+    // distinct commands to fill the sidebar after they are collapsed.
+    let pool = limit * 4;
     // Try FTS5 first; if score is weak, merge in fuzzy scan for typo tolerance.
-    let mut fts_hits = search_fts(conn, query, limit).unwrap_or_default();
+    let mut fts_hits = search_fts(conn, query, pool).unwrap_or_default();
     
     // If FTS found nothing or top result has weak score (<100), also run fuzzy scan
     let needs_fuzzy = fts_hits.is_empty() || (fts_hits.first().map(|h| h.score).unwrap_or(0) < 100);
     
-    if !needs_fuzzy {
-        return Ok(fts_hits);
-    }
-    
-    let scan_hits = search_scan(conn, query, limit)?;
-    
-    // Merge scan results, keeping FTS deduped
-    let mut seen: std::collections::HashSet<String> = fts_hits.iter().map(|h| h.question.clone()).collect();
-    for hit in scan_hits {
-        if seen.insert(hit.question.clone()) {
-            fts_hits.push(hit);
+    if needs_fuzzy {
+        let scan_hits = search_scan(conn, query, pool)?;
+        // Merge scan results, keeping FTS deduped
+        let mut seen: std::collections::HashSet<String> = fts_hits.iter().map(|h| h.question.clone()).collect();
+        for hit in scan_hits {
+            if seen.insert(hit.question.clone()) {
+                fts_hits.push(hit);
+            }
         }
+        fts_hits.sort_by_key(|h| std::cmp::Reverse(h.score));
     }
-    
-    fts_hits.sort_by_key(|h| std::cmp::Reverse(h.score));
-    fts_hits.truncate(limit);
-    Ok(fts_hits)
+
+    // one row per command set: repeating the same command for three near-identical entries
+    // just hides the other answers
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    Ok(fts_hits.into_iter().filter(|h| seen.insert(h.commands.join(" "))).take(limit).collect())
 }
 
 // Small rules-based answers for "close/quit this" in the UI the user is currently in.
@@ -910,13 +920,22 @@ fn words(s: &str) -> Vec<String> {
     s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).flat_map(token_forms).collect()
 }
 
+// Manual entries are written as imperatives ("Show the line number ..."), so the verb of the
+// question matches almost everything and separates nothing.
+fn weak_word(t: &str) -> bool {
+    const WEAK: [&str; 11] = ["show", "print", "display", "list", "see", "view", "check", "set", "get", "use", "make"];
+    WEAK.contains(&t)
+}
+
 // Score one candidate: words the user typed count more than their synonyms, the title, tags and
 // commands count more than the body, and covering every word of the question counts most.
 fn rerank(tokens: &[String], question: &str, tags: &str, commands: &[String], answer: &str) -> i64 {
+    let strong: Vec<&String> = tokens.iter().filter(|t| !weak_word(t)).collect();
+    let tokens: Vec<&String> = if strong.is_empty() { tokens.iter().collect() } else { strong };
     let first_line = answer.lines().next().unwrap_or("");
     let fields: [(Vec<String>, i64); 5] = [
         (words(question), 6),
-        (words(tags), 5),
+        (words(tags), 6),
         (words(&commands.join(" ")), 5),
         (words(first_line), 3),
         (words(answer), 1),
@@ -930,7 +949,7 @@ fn rerank(tokens: &[String], question: &str, tags: &str, commands: &[String], an
     };
     let mut score = 0;
     let mut covered = 0;
-    for t in tokens {
+    for t in &tokens {
         let forms = token_forms(t);
         let direct = field_score(&forms);
         let syn_forms: Vec<String> = forms.iter().flat_map(|f| synonyms(f).iter().map(|s| s.to_string())).collect();
@@ -1158,6 +1177,14 @@ mod tests {
         assert!(cmds.contains(&vec!["<C-X><C-P>".to_string()]));
         assert!(cmds.contains(&vec!["grn".to_string()]));
         assert!(cmds.iter().any(|c| c.contains(&":set spell".to_string())));
+    }
+
+    #[test]
+    fn option_descriptions_skip_their_header() {
+        let text = "\t\t\t\t\t\t*'number'* *'nu'*\n'number' 'nu'\tboolean\t(default off)\n\t\t\tlocal to window\n\tPrint the line number in front of each line.\n\n\t\t\t\t\t\t*'backupdir'* *'bdir'*\n'backupdir' 'bdir'\tstring\t(default \".\")\n\t\t\tglobal\n\t\t\tDisallowed in |modeline|. |no-modeline-option|\n\tList of directories for the backup file, separated with commas.\n";
+        let e = parse_reference(text);
+        assert_eq!(e[0].question, "Print the line number in front of each line.");
+        assert_eq!(e[1].question, "List of directories for the backup file, separated with commas.");
     }
 
     #[test]
