@@ -176,6 +176,7 @@ end
 local function render_results(buf, results)
   local lines = {}
   local sources = {} -- per line, so <CR> anywhere on a result opens its help
+  local starts = {} -- first line of each result block, for j/k and numeric jumps
   local highlights = {} -- {line, col_start, col_end, hl}
   local function add(text, hl, src)
     -- nvim_buf_set_lines rejects items containing newlines
@@ -194,6 +195,7 @@ local function render_results(buf, results)
       -- stored questions are "Chapter - Section"; the section alone reads better
       local title = readable((r.question or ""):gsub("^.- %- ", "", 1))
       local cmds = r.commands or {}
+      starts[i] = #lines + 1
       if #cmds > 0 then
         -- the command is what you came for, so it leads the block
         add(string.format(" %d  %s", i, table.concat(cmds, "  ")), "Title", src)
@@ -223,9 +225,10 @@ local function render_results(buf, results)
       if i < #results then add("") end
     end
     add("")
-    add("  Enter: help · Esc: close", "Comment")
+    add("  j/k move · 1-9 jump · Enter: help · Esc: close", "Comment")
   end
   vim.b[buf].whatthe_sources = sources
+  vim.b[buf].whatthe_starts = starts
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
@@ -233,6 +236,11 @@ local function render_results(buf, results)
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   for _, h in ipairs(highlights) do
     pcall(vim.api.nvim_buf_set_extmark, buf, ns, h[1], h[2], { end_col = h[3], hl_group = h[4] })
+  end
+  -- a fresh set of answers starts at the first one
+  local win = vim.fn.bufwinid(buf)
+  if win ~= -1 and vim.api.nvim_win_is_valid(win) then
+    pcall(vim.api.nvim_win_set_cursor, win, { starts[1] or 1, 0 })
   end
 end
 
@@ -294,7 +302,43 @@ local function ensure_sidebar(context)
   vim.wo[win].foldcolumn = "0"
   vim.wo[win].cursorline = true
   vim.wo[win].winbar = sidebar_title(context)
-  
+
+  local function result_starts()
+    return vim.b[buf].whatthe_starts or {}
+  end
+
+  local function jump_to(n)
+    local line = result_starts()[n]
+    local w = vim.fn.bufwinid(buf)
+    if line and w ~= -1 and vim.api.nvim_win_is_valid(w) then
+      vim.api.nvim_win_set_cursor(w, { line, 0 })
+    end
+  end
+
+  local function step(delta)
+    local list = result_starts()
+    local w = vim.fn.bufwinid(buf)
+    if #list == 0 or w == -1 or not vim.api.nvim_win_is_valid(w) then return end
+    local line = vim.api.nvim_win_get_cursor(w)[1]
+    local idx = 1
+    for i, l in ipairs(list) do
+      if l <= line then idx = i end
+    end
+    idx = math.max(1, math.min(#list, idx + delta))
+    vim.api.nvim_win_set_cursor(w, { list[idx], 0 })
+  end
+
+  for _, key in ipairs({ "j", "<Down>" }) do
+    vim.keymap.set("n", key, function() step(1) end, { buffer = buf, silent = true, desc = "whatthe: next result" })
+  end
+  for _, key in ipairs({ "k", "<Up>" }) do
+    vim.keymap.set("n", key, function() step(-1) end, { buffer = buf, silent = true, desc = "whatthe: previous result" })
+  end
+  for n = 1, 9 do
+    vim.keymap.set("n", tostring(n), function() jump_to(n) end,
+      { buffer = buf, silent = true, desc = "whatthe: jump to result " .. n })
+  end
+
   vim.keymap.set("n", "<CR>", function()
     local src = (vim.b[buf].whatthe_sources or {})[vim.fn.line(".")] or ""
     local tag = src:match("(%S+)$")

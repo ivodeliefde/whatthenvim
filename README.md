@@ -88,8 +88,10 @@ require("whatthe").setup({
   through the questions you asked this session.
 - Completion popups are switched off in the question bar, so typing a
   plain-English question is not interrupted by command completion.
-- In the sidebar: Enter opens the matching `:help` section, Esc or `q` closes
-  it. Nothing is inserted or copied for you: you type the command yourself, which
+- In the sidebar: `j`/`k` (or Up/Down) jump from one suggestion to the next
+  without stopping on its description lines, and `1`–`9` jump straight to that
+  suggestion. Enter opens the matching `:help` section, Esc or `q` closes it.
+  Nothing is inserted or copied for you: you type the command yourself, which
   is how you learn it.
 - Press the keymap again to close the sidebar. Use `2<keymap>` to close it and
   ask a new question.

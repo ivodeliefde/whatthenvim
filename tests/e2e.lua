@@ -246,6 +246,34 @@ local _, j10 = ask("move the window to the left", "far left")
 ok("navigation notation is spelled out", j10:match("Ctrl%+W then H") ~= nil, j10:sub(1, 200))
 ok("sidebar footer says Enter", j10:match("Enter: help") ~= nil, j10:sub(-60))
 
+-- 10b) moving inside the sidebar jumps result to result, not line to line
+local nav_win = results_win()
+local nav_starts = vim.b[results_buf()].whatthe_starts or {}
+ok("results record the first line of each suggestion",
+  #nav_starts >= 4 and nav_starts[1] == 1 and nav_starts[2] > nav_starts[1],
+  table.concat(nav_starts, ","))
+ok("sidebar starts on the first suggestion", vim.api.nvim_win_get_cursor(nav_win)[1] == nav_starts[1])
+vim.api.nvim_set_current_win(nav_win)
+press("j")
+ok("j jumps to the next suggestion", vim.api.nvim_win_get_cursor(nav_win)[1] == nav_starts[2],
+  tostring(vim.api.nvim_win_get_cursor(nav_win)[1]))
+press("<Down>")
+ok("Down also jumps to the next suggestion", vim.api.nvim_win_get_cursor(nav_win)[1] == nav_starts[3],
+  tostring(vim.api.nvim_win_get_cursor(nav_win)[1]))
+press("k")
+ok("k jumps back one suggestion", vim.api.nvim_win_get_cursor(nav_win)[1] == nav_starts[2],
+  tostring(vim.api.nvim_win_get_cursor(nav_win)[1]))
+press("4")
+ok("4 jumps straight to suggestion 4", vim.api.nvim_win_get_cursor(nav_win)[1] == nav_starts[4],
+  tostring(vim.api.nvim_win_get_cursor(nav_win)[1]))
+press("1")
+ok("1 jumps straight to suggestion 1", vim.api.nvim_win_get_cursor(nav_win)[1] == nav_starts[1],
+  tostring(vim.api.nvim_win_get_cursor(nav_win)[1]))
+press("<Up>")
+ok("Up stays on the first suggestion", vim.api.nvim_win_get_cursor(nav_win)[1] == nav_starts[1],
+  tostring(vim.api.nvim_win_get_cursor(nav_win)[1]))
+vim.api.nvim_set_current_win(code_win)
+
 -- 11) question history: pre-fill the last question, Up/Down walk it
 press("2<leader>wt")
 ok("question bar reopens from the sidebar", wait_for(function() return prompt_win() ~= nil end, 2000))
