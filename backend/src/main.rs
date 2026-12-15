@@ -823,14 +823,7 @@ fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<
         fts_hits.sort_by_key(|h| std::cmp::Reverse(h.score));
     }
 
-    // one row per answer: the manual repeats a command (gf / gF) or lists the same text in two
-    // files, and two rows with the same title read like one answer printed twice
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    Ok(fts_hits
-        .into_iter()
-        .filter(|h| seen.insert(h.commands.join(" ")) && seen.insert(title_key(&h.question)))
-        .take(limit)
-        .collect())
+    Ok(collapse(fts_hits, limit))
 }
 
 // Small rules-based answers for "close/quit this" in the UI the user is currently in.
@@ -935,6 +928,49 @@ fn search_fts(conn: &Connection, query: &str, limit: usize) -> Option<Vec<Hit>> 
     Some(hits)
 }
 
+// "gf" and "<C-W>gf" are the same key in two places; keep the guard so "d" and "<C-W>d" (delete
+// vs diagnostics) stay apart
+fn command_key(cmd: &str) -> String {
+    let lower = cmd.trim().to_lowercase();
+    match lower.rfind('>') {
+        Some(i) if lower[i + 1..].chars().count() >= 2 => lower[i + 1..].to_string(),
+        _ => lower,
+    }
+}
+
+// The manual lists a command and its twins as separate entries (gf, gF, <C-W>gf) and repeats some
+// texts in two files, so the same answer showed up as several rows. Collapse them into one row
+// that carries every command, which also frees the other slots.
+fn collapse(hits: Vec<Hit>, limit: usize) -> Vec<Hit> {
+    let mut out: Vec<Hit> = Vec::new();
+    let mut by_title: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut by_cmd: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for h in hits {
+        let title = title_key(&h.question);
+        let mut keys: Vec<String> = h.commands.iter().map(|c| command_key(c)).collect();
+        keys.sort();
+        let key = keys.join(" ");
+        match by_title.get(&title).or_else(|| by_cmd.get(&key)).copied() {
+            Some(i) => {
+                for c in &h.commands {
+                    if !out[i].commands.contains(c) { out[i].commands.push(c.clone()); }
+                }
+            }
+            None => {
+                by_title.insert(title, out.len());
+                by_cmd.insert(key, out.len());
+                out.push(h);
+            }
+        }
+        if out.len() == limit { break; }
+    }
+    // the plain command leads: "gf  <C-W>gf" reads better than the other way round
+    for h in out.iter_mut() {
+        h.commands.sort_by_key(|c| c.chars().count());
+    }
+    out
+}
+
 // same title, different punctuation: ":s///g" and ":s///g." are one answer
 fn title_key(s: &str) -> String {
     s.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect::<String>().trim().to_string()
@@ -949,6 +985,23 @@ fn words(s: &str) -> Vec<String> {
 fn weak_word(t: &str) -> bool {
     const WEAK: [&str; 11] = ["show", "print", "display", "list", "see", "view", "check", "set", "get", "use", "make"];
     WEAK.contains(&t)
+}
+
+// An entry that only applies in one place says so ("...under the cursor", "in Visual mode"). When
+// the question does not mention that place, the plainer command is usually the answer it wants.
+const PRECONDITIONS: [(&str, &[&str]); 3] = [
+    ("under the cursor", &["cursor"]),
+    ("visual mode", &["visual", "select"]),
+    ("insert mode", &["insert"]),
+];
+
+fn precondition_penalty(forms: &[String], question: &str) -> i64 {
+    let q = question.to_lowercase();
+    PRECONDITIONS
+        .iter()
+        .filter(|(phrase, _)| q.contains(phrase))
+        .filter(|(_, triggers)| !triggers.iter().any(|t| forms.iter().any(|f| f == t)))
+        .count() as i64
 }
 
 // Score one candidate: words the user typed count more than their synonyms, the title, tags and
@@ -983,8 +1036,10 @@ fn rerank(tokens: &[String], question: &str, tags: &str, commands: &[String], an
         score += best;
     }
     let n = tokens.len().max(1) as i64;
+    let forms: Vec<String> = tokens.iter().flat_map(|t| token_forms(t)).collect();
     // all words matched beats many matches of one word
     score + 8 * covered * covered / n + if commands.is_empty() { 0 } else { 2 }
+        - 2 * precondition_penalty(&forms, question)
 }
 
 fn search_scan(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
@@ -1201,6 +1256,32 @@ mod tests {
         assert!(cmds.contains(&vec!["<C-X><C-P>".to_string()]));
         assert!(cmds.contains(&vec!["grn".to_string()]));
         assert!(cmds.iter().any(|c| c.contains(&":set spell".to_string())));
+    }
+
+    #[test]
+    fn twin_commands_collapse_into_one_row() {
+        let hit = |q: &str, cmds: &[&str]| Hit {
+            question: q.into(),
+            answer: String::new(),
+            commands: cmds.iter().map(|s| s.to_string()).collect(),
+            score: 0,
+            source: String::new(),
+        };
+        let out = collapse(
+            vec![
+                hit("Open a new tabpage and edit the file name.", &["<C-W>gf"]),
+                hit("edit the file whose name is under the cursor", &["gf"]),
+                hit("delete N lines", &["dd"]),
+                hit("delete [range] lines", &["d"]),
+                hit("show diagnostics", &["<C-W>d"]),
+            ],
+            5,
+        );
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].commands, vec!["gf", "<C-W>gf"]);
+        // "d" (delete) and "<C-W>d" (diagnostics) are different commands
+        assert!(out.iter().any(|h| h.commands == vec!["<C-W>d"]));
+        assert!(out.iter().any(|h| h.commands == vec!["d"]));
     }
 
     #[test]
