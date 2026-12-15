@@ -8,18 +8,20 @@ executed; you type the commands yourself.
 ```
 What the?! how do I quit this thing?
 
-Close the buffer
-  Save and quit with :wq, quit with :q, or close just this buffer with :bd.
-  :wq  :q  :bd
+ 1  :wq  :q  :bd
+    Close the buffer
+    Save and quit with :wq, quit with :q, or close just this buffer with :bd.
 ```
 
 ## How it works
 
 - `lua/whatthe/` opens a floating question bar and shows the answers in a
   right-hand sidebar. Your current window keeps focus, and the answers update
-  as you type (a query takes about 20ms). Press Enter on a result to open the
-  matching `:help` section. Commands written in Vim's key notation (`<C-W>H`,
-  `<CR>`) get a plain-key line underneath (`Ctrl+W then H`, `Enter`).
+  as you type (a query takes about 20ms). Each result leads with its command,
+  followed by the section title and one line of explanation. Commands written
+  in Vim's key notation (`<C-W>H`, `<CR>`) get a plain-key line underneath
+  (`Ctrl+W then H`, `Enter`). Press Enter on a result to open the matching
+  `:help` section.
 - `backend/` is a small Rust CLI that stores and searches entries in a local
   SQLite database (`~/.local/share/nvim/whatthe.db`). It runs offline and
   needs no server or account.
@@ -84,6 +86,8 @@ require("whatthe").setup({
   question bar.
 - The question bar reopens with your last question filled in. Up and Down walk
   through the questions you asked this session.
+- Completion popups are switched off in the question bar, so typing a
+  plain-English question is not interrupted by command completion.
 - In the sidebar: Enter opens the matching `:help` section, Esc or `q` closes
   it. Nothing is inserted or copied for you: you type the command yourself, which
   is how you learn it.

@@ -168,6 +168,11 @@ local function plain_command(cmd)
   return #steps > 0 and table.concat(steps, " then ") or nil
 end
 
+-- manual prose uses |tag| for help links; the pipes are noise in a narrow sidebar
+local function readable(s)
+  return (s:gsub("|([^|]+)|", "%1"))
+end
+
 local function render_results(buf, results)
   local lines = {}
   local sources = {} -- per line, so <CR> anywhere on a result opens its help
@@ -187,12 +192,13 @@ local function render_results(buf, results)
     for i, r in ipairs(results) do
       local src = r.source or ""
       -- stored questions are "Chapter - Section"; the section alone reads better
-      local title = (r.question or ""):gsub("^.- %- ", "", 1)
-      add(string.format(" %d. %s", i, title), "Title", src)
-      if r.commands and #r.commands > 0 then
-        add("    " .. table.concat(r.commands, "  "), "Special", src)
+      local title = readable((r.question or ""):gsub("^.- %- ", "", 1))
+      local cmds = r.commands or {}
+      if #cmds > 0 then
+        -- the command is what you came for, so it leads the block
+        add(string.format(" %d  %s", i, table.concat(cmds, "  ")), "Title", src)
         local plain, seen = {}, {}
-        for _, cmd in ipairs(r.commands) do
+        for _, cmd in ipairs(cmds) do
           local p = plain_command(cmd)
           if p and not seen[p] then
             seen[p] = true
@@ -200,16 +206,18 @@ local function render_results(buf, results)
           end
         end
         if #plain > 0 then
-          add("      " .. table.concat(plain, "  ·  "), "Comment", src)
+          add("    " .. table.concat(plain, "  ·  "), "Comment", src)
         end
+        add("    " .. title, nil, src)
+      else
+        add(string.format(" %d  %s", i, title), "Title", src)
       end
       -- the manual sections are long; show only the first sentence, <CR> opens the full help
       local first = (r.answer or ""):match("^(.-)\n%s*\n") or r.answer or ""
-      first = vim.trim(first:gsub("%s+", " "))
+      first = readable(vim.trim(first:gsub("%s+", " ")))
       first = first:match("^(.-[.!?])%s") or first
-      if #first > 100 then first = first:sub(1, 97) .. "..." end
-      local where = (src ~= "" and src ~= "context" and src ~= "fallback") and ("  (" .. src .. ")") or ""
-      add("    " .. first .. where, "Comment", src)
+      if #first > 78 then first = first:sub(1, 75) .. "..." end
+      add("    " .. first, "Comment", src)
       if i < #results then add("") end
     end
     add("")
@@ -282,6 +290,7 @@ local function ensure_sidebar(context)
   vim.wo[win].relativenumber = false
   vim.wo[win].signcolumn = "no"
   vim.wo[win].foldcolumn = "0"
+  vim.wo[win].cursorline = true
   vim.wo[win].winbar = sidebar_title(context)
   
   vim.keymap.set("n", "<CR>", function()
@@ -327,6 +336,11 @@ local function ask(cb)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].swapfile = false
+  -- a plain-English question is not code: switch off blink.cmp/LazyVim completion popups
+  vim.b[buf].completion = false
+  vim.b[buf].copilot_suggestion_auto_trigger = false
+  vim.bo[buf].completefunc = ""
+  vim.bo[buf].omnifunc = ""
   local width = math.max(40, math.min(80, math.floor(vim.o.columns * 0.45)))
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",

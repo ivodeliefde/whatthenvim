@@ -108,6 +108,13 @@ end
 -- 0) question bar basics
 local pw = open_prompt()
 ok("question bar opens in a float", pw ~= nil and (vim.api.nvim_win_get_config(pw).relative or "") == "editor")
+if pw then
+  local pb = vim.api.nvim_win_get_buf(pw)
+  ok("question bar switches off completion popups",
+    vim.b[pb].completion == false and vim.b[pb].copilot_suggestion_auto_trigger == false
+      and vim.bo[pb].completefunc == "" and vim.bo[pb].omnifunc == "",
+    tostring(vim.b[pb].completion) .. "/" .. tostring(vim.b[pb].copilot_suggestion_auto_trigger))
+end
 local ptitle = ""
 if pw then
   for _, chunk in ipairs(vim.api.nvim_win_get_config(pw).title or {}) do ptitle = ptitle .. chunk[1] end
@@ -140,6 +147,8 @@ ok("esc closes the reopened bar", wait_for(function() return prompt_win() == nil
 local done, joined, lines = ask("how do I quit vim", "[Qq]uit")
 local sw = results_win()
 ok("quit query returns a quit answer", joined:match("[Qq]uit") ~= nil, "done=" .. tostring(done))
+ok("first result leads with its command", (lines[1] or ""):match("^%s*1%s+") ~= nil and (lines[1] or ""):match(":") ~= nil, lines[1])
+ok("result title follows the command", (lines[2] or ""):match("Close the buffer") ~= nil, tostring(lines[2]))
 ok("quit query shows :q/ZZ", joined:match(":q") ~= nil or joined:match("ZZ") ~= nil)
 ok("quit query no error", not joined:match("^%s*Error:"))
 if sw then
@@ -149,6 +158,7 @@ if sw then
   ok("results window is narrow", vim.api.nvim_win_get_width(sw) <= 48, "width=" .. vim.api.nvim_win_get_width(sw))
   ok("winbar says What the?!", (vim.wo[sw].winbar or ""):find("What the?!", 1, true) ~= nil, vim.wo[sw].winbar)
   ok("sidebar is fixed width", vim.wo[sw].winfixwidth == true)
+  ok("sidebar highlights the current line", vim.wo[sw].cursorline == true)
 else
   ok("results window exists", false)
 end
@@ -178,12 +188,13 @@ ok("'search replace' returns substitution", j5:match("Substitution") ~= nil or j
 vim.bo[code_buf].filetype = ""
 local _, j6, l6 = ask("how to close it?", "Close the buffer")
 ok("buffer context suggests :wq", j6:match(":wq") ~= nil, "first=" .. tostring(l6[1]))
-ok("buffer hint is first result", (l6[1] or ""):match("Close the buffer") ~= nil, l6[1])
+ok("buffer hint is first result", (l6[2] or ""):match("Close the buffer") ~= nil, tostring(l6[2]))
 
 -- 7) context: dashboard
 vim.bo[code_buf].filetype = "lazy"
 local _, j7, l7 = ask("how to close it?", "Close the dashboard")
-ok("dashboard hint is first result", (l7[1] or ""):match("dashboard") ~= nil, l7[1])
+ok("dashboard hint is first result", (l7[1] or ""):match("^%s*1%s+q%s*$") ~= nil and (l7[2] or ""):match("dashboard") ~= nil,
+  tostring(l7[1]) .. " / " .. tostring(l7[2]))
 ok("dashboard hint suggests q only", j7:match("You're on the dashboard: press q to close it") ~= nil, tostring(l7[2]))
 local w7 = results_win()
 ok("winbar shows dashboard context", w7 ~= nil and (vim.wo[w7].winbar or ""):match("dashboard") ~= nil, w7 and vim.wo[w7].winbar or "no win")
@@ -215,12 +226,13 @@ ok("still one sidebar window after re-ask", #vim.api.nvim_list_wins() == wins_be
 -- 8) context: explorer
 vim.bo[code_buf].filetype = "netrw"
 local _, _, l8 = ask("how to close it?", "Close the file explorer")
-ok("explorer hint suggests q", (l8[1] or ""):match("explorer") ~= nil, l8[1])
+ok("explorer hint suggests q", (l8[1] or ""):match("^%s*1%s+q%s*$") ~= nil and (l8[2] or ""):match("explorer") ~= nil,
+  tostring(l8[1]) .. " / " .. tostring(l8[2]))
 
 -- 9) explicit target beats the context hint
 vim.bo[code_buf].filetype = "lazy"
 local _, _, l9 = ask("how to close the window", "window")
-ok("explicit window target skips dashboard hint", (l9[1] or ""):match("dashboard") == nil, l9[1])
+ok("explicit window target skips dashboard hint", (l9[2] or ""):match("dashboard") == nil, tostring(l9[2]))
 local _, j9b = ask("quit vim", ":q")
 ok("'quit vim' on dashboard still answers vim quit", j9b:match(":q") ~= nil, j9b:sub(1, 80))
 vim.bo[code_buf].filetype = ""
