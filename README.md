@@ -21,8 +21,9 @@ Close the buffer
 - `backend/` is a small Rust CLI that stores and searches entries in a local
   SQLite database (`~/.local/share/nvim/whatthe.db`). It runs offline and
   needs no server or account.
-- The entries come from Neovim's own user manual (`doc/usr_*.txt` in your
-  runtime). They are indexed on first run and re-indexed when the docs change,
+- The entries come from Neovim's own docs in your runtime: the user manual
+  (`doc/usr_*.txt`), the user-facing reference manual (`change.txt`,
+  `motion.txt`, `options.txt`, `windows.txt`, ...) and `quickref.txt`. They are indexed on first run and re-indexed when the docs change,
   for example after a Neovim upgrade.
 - Search uses SQLite FTS5 full-text search, with fuzzy matching for typos and a
   small synonym list ("exit" also finds "quit").
@@ -79,6 +80,8 @@ require("whatthe").setup({
 - Press the keymap again to close the sidebar. Use `2<keymap>` to close it and
   ask a new question.
 - The keymap, `<Esc>` or `<C-c>` closes the question bar.
+- Run `:checkhealth whatthe` if no answers show up. It checks the backend
+  binary, the doc directory, the database and the keymap, and runs a test query.
 
 ## Scope
 
