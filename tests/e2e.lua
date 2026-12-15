@@ -68,6 +68,12 @@ local function open_prompt()
   return wait_for(function() return prompt_win() ~= nil end, 2000) and prompt_win() or nil
 end
 
+local function prompt_text()
+  local w = prompt_win()
+  if not w then return "" end
+  return vim.trim(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, 1, false)[1] or "")
+end
+
 local function submit(q)
   local w = prompt_win()
   if not w then return false end
@@ -222,6 +228,28 @@ vim.bo[code_buf].filetype = ""
 -- one sidebar window at a time, focus never moves
 ok("sidebar replaced across queries", #vim.api.nvim_list_wins() == wins_before + 1, "wins=" .. #vim.api.nvim_list_wins())
 ok("focus stays in the code window for every query", vim.api.nvim_get_current_win() == code_win)
+
+-- 10) Vim key notation is spelled out in the sidebar
+local _, j10 = ask("move the window to the left", "far left")
+ok("navigation notation is spelled out", j10:match("Ctrl%+W then H") ~= nil, j10:sub(1, 200))
+ok("sidebar footer says Enter", j10:match("Enter: help") ~= nil, j10:sub(-60))
+
+-- 11) question history: pre-fill the last question, Up/Down walk it
+press("2<leader>wt")
+ok("question bar reopens from the sidebar", wait_for(function() return prompt_win() ~= nil end, 2000))
+ok("question bar pre-fills the last question", prompt_text() == "move the window to the left", prompt_text())
+submit("exit vim")
+wait_for(function() return prompt_win() == nil end, 2000)
+press("2<leader>wt")
+wait_for(function() return prompt_win() ~= nil end, 2000)
+ok("reopening after a new question pre-fills it", prompt_text() == "exit vim", prompt_text())
+press("<Up>")
+ok("Up recalls the previous question", prompt_text() == "move the window to the left", prompt_text())
+press("<Down>")
+ok("Down returns to the newer question", prompt_text() == "exit vim", prompt_text())
+press("<Esc>")
+ok("closing the history bar leaves focus in code", wait_for(function() return prompt_win() == nil end, 2000)
+  and vim.api.nvim_get_current_win() == code_win)
 
 -- final dismiss: one press closes, nothing reopens
 m.open()

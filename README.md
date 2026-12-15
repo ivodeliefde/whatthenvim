@@ -17,8 +17,9 @@ Close the buffer
 
 - `lua/whatthe/` opens a floating question bar and shows the answers in a
   right-hand sidebar. Your current window keeps focus, and the answers update
-  as you type (a query takes about 20ms). Press `<CR>` on a result to open the
-  matching `:help` section.
+  as you type (a query takes about 20ms). Press Enter on a result to open the
+  matching `:help` section. Commands written in Vim's key notation (`<C-W>H`,
+  `<CR>`) get a plain-key line underneath (`Ctrl+W then H`, `Enter`).
 - `backend/` is a small Rust CLI that stores and searches entries in a local
   SQLite database (`~/.local/share/nvim/whatthe.db`). It runs offline and
   needs no server or account.
@@ -31,8 +32,10 @@ Close the buffer
 - The plugin passes the current context (`buffer`, `dashboard`, `explorer`,
   `help`, `terminal`, `prompt`, `quickfix`) to the backend. For "close/quit
   this" questions it adds a hint for that context, such as `q` on the dashboard
-  or `<Esc>` in a picker. Questions with an explicit target ("close the
-  window", "quit vim") get the regular search results.
+  or `<Esc>` in a picker. In a terminal, "move the terminal left" means moving
+  the current window (the manual's `Ctrl+W H`), and `:terminal` suggestions are
+  pushed down unless you ask to open one. Questions with an explicit target
+  ("close the window", "quit vim") get the regular search results.
 
 ## Install (lazy.nvim)
 
@@ -77,14 +80,16 @@ require("whatthe").setup({
 ## Usage
 
 - Press the keymap (default `<leader>?`) or run `:WhatThe` and type a question.
-  The sidebar answers while you type; `<CR>` keeps the answers and closes the
+  The sidebar answers while you type; Enter keeps the answers and closes the
   question bar.
-- In the sidebar: `<CR>` opens the matching `:help` section, `Esc` or `q` closes
+- The question bar reopens with your last question filled in. Up and Down walk
+  through the questions you asked this session.
+- In the sidebar: Enter opens the matching `:help` section, Esc or `q` closes
   it. Nothing is inserted or copied for you: you type the command yourself, which
   is how you learn it.
 - Press the keymap again to close the sidebar. Use `2<keymap>` to close it and
   ask a new question.
-- The keymap, `<Esc>` or `<C-c>` closes the question bar.
+- The keymap, Esc or `Ctrl+C` closes the question bar.
 - Run `:checkhealth whatthe` if no answers show up. It checks the backend
   binary, the doc directory, the database and the keymap, and runs a test query.
 

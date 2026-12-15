@@ -112,6 +112,62 @@ M._health = {
   decode_response = decode_response,
 }
 
+-- Turn Vim's key notation (<C-W>H, <CR>, ...) into something a newer user can read and press.
+local key_names = {
+  cr = "Enter", esc = "Esc", bs = "Backspace", tab = "Tab", space = "Space", del = "Delete",
+  up = "Up", down = "Down", left = "Left", right = "Right", home = "Home", ["end"] = "End",
+  pageup = "PageUp", pagedown = "PageDown",
+}
+local key_mods = { C = "Ctrl", S = "Shift", M = "Alt", A = "Alt" }
+
+local function plain_key(spec)
+  local mods, rest = {}, spec
+  while true do
+    local mod, r = rest:match("^([CSMA])%-(.+)$")
+    if not mod then break end
+    table.insert(mods, key_mods[mod])
+    rest = r
+  end
+  local name = key_names[rest:lower()]
+  if not name then
+    if rest:lower() == "leader" then
+      name = "leader"
+    elseif #rest == 1 then
+      name = rest
+    else
+      return nil
+    end
+  end
+  if #mods > 0 then
+    if #name == 1 then name = name:upper() end
+    return table.concat(mods, "+") .. "+" .. name
+  end
+  return name
+end
+
+local function plain_command(cmd)
+  if not cmd:find("<[^>]+>") then return nil end
+  local steps = {}
+  local i = 1
+  while i <= #cmd do
+    local s, e = cmd:find("<([^>]+)>", i)
+    local literal = cmd:sub(i, (s or #cmd + 1) - 1)
+    if literal ~= "" then
+      if literal:find("%s") or literal:sub(1, 1) == ":" then
+        table.insert(steps, literal)
+      else
+        for ch in literal:gmatch(".") do table.insert(steps, ch) end
+      end
+    end
+    if not s then break end
+    local plain = plain_key(cmd:sub(s + 1, e - 1))
+    if not plain then return nil end
+    table.insert(steps, plain)
+    i = e + 1
+  end
+  return #steps > 0 and table.concat(steps, " then ") or nil
+end
+
 local function render_results(buf, results)
   local lines = {}
   local sources = {} -- per line, so <CR> anywhere on a result opens its help
@@ -135,6 +191,17 @@ local function render_results(buf, results)
       add(string.format(" %d. %s", i, title), "Title", src)
       if r.commands and #r.commands > 0 then
         add("    " .. table.concat(r.commands, "  "), "Special", src)
+        local plain, seen = {}, {}
+        for _, cmd in ipairs(r.commands) do
+          local p = plain_command(cmd)
+          if p and not seen[p] then
+            seen[p] = true
+            table.insert(plain, p)
+          end
+        end
+        if #plain > 0 then
+          add("      " .. table.concat(plain, "  ·  "), "Comment", src)
+        end
       end
       -- the manual sections are long; show only the first sentence, <CR> opens the full help
       local first = (r.answer or ""):match("^(.-)\n%s*\n") or r.answer or ""
@@ -146,7 +213,7 @@ local function render_results(buf, results)
       if i < #results then add("") end
     end
     add("")
-    add("  <CR> help · Esc close", "Comment")
+    add("  Enter: help · Esc: close", "Comment")
   end
   vim.b[buf].whatthe_sources = sources
   vim.bo[buf].modifiable = true
@@ -245,6 +312,15 @@ local function set_lines(buf, lines)
   vim.bo[buf].modifiable = false
 end
 
+-- questions submitted in this session; reopening the bar pre-fills the last one
+local history = {}
+
+local function remember(q)
+  if q == "" or history[#history] == q then return end
+  table.insert(history, q)
+  if #history > 50 then table.remove(history, 1) end
+end
+
 local function ask(cb)
   if prompt.win and vim.api.nvim_win_is_valid(prompt.win) then close_prompt() end
   local buf = vim.api.nvim_create_buf(false, true)
@@ -265,17 +341,55 @@ local function ask(cb)
   })
   prompt.win = win
   local text = function() return vim.trim(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or "") end
+  local pos = #history + 1 -- #history + 1 is the unsent draft
+  local draft = ""
+  if #history > 0 then
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { history[#history] })
+    pos = #history
+  end
   local timer
   local function stop() if timer then timer:stop() timer = nil end end
+  local function show_line(q)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { q })
+    vim.api.nvim_win_set_cursor(win, { 1, #q })
+    stop()
+    if q ~= "" then cb(q) end
+  end
+  local function history_step(delta)
+    if #history == 0 then return end
+    local cur = text()
+    if delta < 0 then
+      if pos > #history then
+        draft = cur
+        pos = #history
+      elseif pos > 1 then
+        pos = pos - 1
+      else
+        return
+      end
+      show_line(history[pos])
+    else
+      if pos < #history then
+        pos = pos + 1
+        show_line(history[pos])
+      elseif pos == #history then
+        pos = #history + 1
+        show_line(draft)
+      end
+    end
+  end
   local function submit()
     stop()
     local q = text()
+    remember(q)
     close_prompt()
     cb(q)
   end
   local function cancel() stop() close_prompt() end
   local map = { buffer = buf, silent = true }
   vim.keymap.set({ "n", "i" }, "<CR>", submit, map)
+  vim.keymap.set({ "n", "i" }, "<Up>", function() history_step(-1) end, map)
+  vim.keymap.set({ "n", "i" }, "<Down>", function() history_step(1) end, map)
   vim.keymap.set("i", "<C-c>", cancel, map)
   vim.keymap.set({ "n", "i" }, "<Esc>", cancel, map)
   if M.config.keymap and M.config.keymap ~= "" then
@@ -288,15 +402,21 @@ local function ask(cb)
   vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
     buffer = buf,
     callback = function()
+      local q = text()
+      -- typing starts a new draft instead of editing the history entry
+      if q ~= (pos <= #history and history[pos] or draft) then
+        pos = #history + 1
+        draft = q
+      end
       stop()
       timer = vim.defer_fn(function()
         timer = nil
-        local q = text()
-        if q ~= "" then cb(q) end
+        local q2 = text()
+        if q2 ~= "" then cb(q2) end
       end, 120)
     end,
   })
-  vim.cmd("startinsert")
+  vim.cmd(#history > 0 and "startinsert!" or "startinsert")
 end
 
 function M.open()
